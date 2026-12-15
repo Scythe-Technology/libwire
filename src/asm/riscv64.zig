@@ -923,15 +923,8 @@ pub fn comptimeStruct(comptime fields: []const common.Type, comptime force_align
 pub fn createArray(@"type": common.Type, amt: usize) common.Type {
     if (amt == 0) return .{ .size = 0, .alignment = .@"1" };
 
-    var cursor: usize = 0;
-    var alignment: std.mem.Alignment = .@"1";
-    for (0..amt) |_| {
-        alignment = alignment.max(@"type".alignment);
-        cursor = @"type".alignment.forward(cursor);
-        cursor += @"type".size;
-    }
-
-    const size = alignment.forward(cursor);
+    const alignment = @"type".alignment;
+    const size = amt * alignment.forward(@"type".size);
     const step = alignment.toByteUnits();
     const ratio = if (step != 0 and size % step == 0) size / step else 0;
     const hfa = @"type".class == .sse and ratio >= 1 and ratio <= 2;

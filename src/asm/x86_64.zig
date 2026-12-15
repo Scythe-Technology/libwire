@@ -973,11 +973,16 @@ const Placed = struct {
     }
 };
 
-fn layoutType(placed: Placed, result_align: std.mem.Alignment, offsets: ?[]usize) common.Type {
-    const size = result_align.forward(placed.cursor);
+fn aggregateType(
+    size: usize,
+    alignment: std.mem.Alignment,
+    low_in: common.Type.Eightbyte,
+    high_in: common.Type.Eightbyte,
+    offsets: ?[]const usize,
+) common.Type {
     var class: common.Type.Class = undefined;
-    var low = placed.low;
-    var high = placed.high;
+    var low = low_in;
+    var high = high_in;
 
     if (comptime CallingConvention == .Windows) {
         if (size == 1 or size == 2 or size == 4 or size == 8) {
@@ -1001,7 +1006,7 @@ fn layoutType(placed: Placed, result_align: std.mem.Alignment, offsets: ?[]usize
 
     return .{
         .size = size,
-        .alignment = result_align,
+        .alignment = alignment,
         .offsets = offsets,
         .class = class,
         .eightbytes = .{
@@ -1009,6 +1014,10 @@ fn layoutType(placed: Placed, result_align: std.mem.Alignment, offsets: ?[]usize
             .high = high,
         },
     };
+}
+
+fn layoutType(placed: Placed, result_align: std.mem.Alignment, offsets: ?[]usize) common.Type {
+    return aggregateType(result_align.forward(placed.cursor), result_align, placed.low, placed.high, offsets);
 }
 
 fn layoutStruct(fields: []const common.Type, force_alignment: ?std.mem.Alignment, offsets: ?[]usize) error{PoorAlignment}!common.Type {
@@ -1057,12 +1066,26 @@ pub fn createArray(@"type": common.Type, amt: usize) common.Type {
     if (amt == 0)
         return .{ .size = 0, .alignment = .@"1" };
 
-    var placed: Placed = .{};
-    for (0..amt) |i| {
-        placed.add(@"type", i, null);
+    const alignment = @"type".alignment;
+    const stride = alignment.forward(@"type".size);
+    const size = amt * stride;
+
+    var low: common.Type.Eightbyte = .none;
+    var high: common.Type.Eightbyte = .none;
+    if (comptime CallingConvention != .Windows) {
+        if (size <= 16) {
+            mergeField(&low, &high, @"type", 0);
+            if (amt > 1 and size > 8) {
+                if (stride < 8) {
+                    mergeEightbyte(&high, low);
+                } else {
+                    mergeField(&low, &high, @"type", stride);
+                }
+            }
+        }
     }
 
-    return layoutType(placed, placed.alignment, null);
+    return aggregateType(size, alignment, low, high, null);
 }
 
 pub inline fn canFitInArgRegister(class: common.Type.Class, size: usize, arg_pos: usize) bool {

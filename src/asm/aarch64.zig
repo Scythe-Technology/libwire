@@ -830,20 +830,16 @@ pub fn comptimeStruct(comptime fields: []const common.Type, comptime force_align
 pub fn createArray(@"type": common.Type, amt: usize) common.Type {
     if (amt == 0) return .{ .size = 0, .alignment = .@"1" };
 
-    var cursor: usize = 0;
-    var alignment: std.mem.Alignment = .@"1";
-    for (0..amt) |_| {
-        alignment = alignment.max(@"type".alignment);
-        cursor = @"type".alignment.forward(cursor);
-        cursor += @"type".size;
-    }
-
-    const size = alignment.forward(cursor);
+    const alignment = @"type".alignment;
+    const size = amt * alignment.forward(@"type".size);
 
     // `[3]f64` is 24 bytes and still three D registers. `[5]f32` is not an HFA.
     const step = hfaStep(@"type");
     const members: usize = if (step) |s| amt * (@"type".size / s) else 0;
-    const hfa = step != null and members >= 1 and members <= 4 and size == members * step.?;
+    const hfa = if (step) |s|
+        members >= 1 and members <= 4 and size == members * s
+    else
+        false;
     const class: common.Type.Class = if (hfa) .sse else if (size > 16) .mem else .int;
 
     return .{
