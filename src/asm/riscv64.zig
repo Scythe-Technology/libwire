@@ -226,6 +226,8 @@ pub const AssemblyBuilder = struct {
         fmv_w_x: struct { Register, Register },
         fmv_x_d: struct { Register, Register },
         fmv_d_x: struct { Register, Register },
+        fmv_s: struct { Register, Register },
+        fmv_d: struct { Register, Register },
         jalr: struct { Register, Register, i32 },
 
         pub fn emit(self: Instruction, writer: *std.Io.Writer) !void {
@@ -262,6 +264,9 @@ pub const AssemblyBuilder = struct {
                 .fmv_w_x => |insn| try emitR(writer, 0x53, 0, 0x78, insn[0], insn[1], .zero),
                 .fmv_x_d => |insn| try emitR(writer, 0x53, 0, 0x71, insn[0], insn[1], .zero),
                 .fmv_d_x => |insn| try emitR(writer, 0x53, 0, 0x79, insn[0], insn[1], .zero),
+                // FSGNJ.S / FSGNJ.D with rs2 == rs1 is the canonical fmv.s / fmv.d pseudo.
+                .fmv_s => |insn| try emitR(writer, 0x53, 0, 0x10, insn[0], insn[1], insn[1]),
+                .fmv_d => |insn| try emitR(writer, 0x53, 0, 0x11, insn[0], insn[1], insn[1]),
                 .jalr => |insn| try emitI(writer, 0x67, 0, insn[0], insn[1], insn[2]),
             }
         }
@@ -340,7 +345,7 @@ pub const AssemblyBuilder = struct {
                 inline .sd, .sw, .sh, .sb, .fsd, .fsw => |insn| {
                     std.debug.print("{s} {s}, {}({s})\n", .{ @tagName(self), @tagName(insn[0]), insn[2], @tagName(insn[1]) });
                 },
-                inline .fmv_x_w, .fmv_w_x, .fmv_x_d, .fmv_d_x => |insn| {
+                inline .fmv_x_w, .fmv_w_x, .fmv_x_d, .fmv_d_x, .fmv_s, .fmv_d => |insn| {
                     std.debug.print("{s} {s}, {s}\n", .{ @tagName(self), @tagName(insn[0]), @tagName(insn[1]) });
                 },
                 .jalr => |insn| std.debug.print("jalr {s}, {}({s})\n", .{ @tagName(insn[0]), insn[2], @tagName(insn[1]) }),
@@ -568,6 +573,18 @@ pub const AssemblyBuilder = struct {
         try requireFp(rd);
         try requireGp(rs1);
         try self.appendInsn(.{ .fmv_d_x = .{ rd, rs1 } });
+    }
+
+    pub fn fmv_s(self: *AssemblyBuilder, rd: Register, rs1: Register) !void {
+        try requireFp(rd);
+        try requireFp(rs1);
+        try self.appendInsn(.{ .fmv_s = .{ rd, rs1 } });
+    }
+
+    pub fn fmv_d(self: *AssemblyBuilder, rd: Register, rs1: Register) !void {
+        try requireFp(rd);
+        try requireFp(rs1);
+        try self.appendInsn(.{ .fmv_d = .{ rd, rs1 } });
     }
 
     pub fn jalr(self: *AssemblyBuilder, rd: Register, rs1: Register, imm: i32) !void {
@@ -1137,6 +1154,8 @@ test "riscv64 AssemblyBuilder float encodings" {
     try code.fmv_d_x(.fa0, .a0);
     try code.fmv_x_d(.t0, .ft0);
     try code.fmv_d_x(.ft11, .t6);
+    try code.fmv_s(.fa0, .fa1);
+    try code.fmv_d(.fa0, .fa1);
     try expectBytes(&code, &.{
         0x07, 0x25, 0x05, 0x00, // flw fa0, 0(a0)
         0x27, 0x20, 0xa5, 0x00, // fsw fa0, 0(a0)
@@ -1150,6 +1169,8 @@ test "riscv64 AssemblyBuilder float encodings" {
         0x53, 0x05, 0x05, 0xf2, // fmv.d.x fa0, a0
         0xd3, 0x02, 0x00, 0xe2, // fmv.x.d t0, ft0
         0xd3, 0x8f, 0x0f, 0xf2, // fmv.d.x ft11, t6
+        0x53, 0x85, 0xb5, 0x20, // fmv.s fa0, fa1
+        0x53, 0x85, 0xb5, 0x22, // fmv.d fa0, fa1
     });
 }
 
