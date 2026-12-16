@@ -253,6 +253,156 @@ pub fn uses(buf: []VReg, inst: Inst) usize {
 
 pub const no_use: u32 = std.math.maxInt(u32);
 
+pub const VRegInfo = struct {
+    def_idx: i32 = -1,
+    last_use: u32 = no_use,
+    use_count: u16 = 0,
+    crosses_call: bool = false,
+    addr_taken: bool = false,
+    /// True when any use reads bits beyond the value's byte width (call arg,
+    /// return value, pointer, or widened store). False when only stored at its
+    /// own size or passed to address_of.
+    needs_extend: bool = false,
+};
+
+pub fn analyze(
+    allocator: std.mem.Allocator,
+    insts: []const Inst,
+    vreg_types: []const common.Type,
+    extra: []const VReg,
+) ![]VRegInfo {
+    const info = try allocator.alloc(VRegInfo, vreg_types.len);
+    @memset(info, .{});
+
+    var call_indices_buf: [64]u32 = undefined;
+    var n_calls: usize = 0;
+
+    for (insts, 0..) |inst, i| {
+        const idx: u32 = @intCast(i);
+        if (inst.def()) |d| {
+            info[d.int()].def_idx = @intCast(i);
+        }
+        switch (inst) {
+            .allocate => {},
+            .address_of => |x| {
+                const s = &info[x.source.int()];
+                s.last_use = idx;
+                s.use_count +|= 1;
+                s.addr_taken = true;
+            },
+            .load => |x| switch (x.pointer) {
+                .virtual => |v| {
+                    const s = &info[v.int()];
+                    s.last_use = idx;
+                    s.use_count +|= 1;
+                    s.needs_extend = true;
+                },
+                else => {},
+            },
+            .store => |x| {
+                switch (x.pointer) {
+                    .virtual => |v| {
+                        const s = &info[v.int()];
+                        s.last_use = idx;
+                        s.use_count +|= 1;
+                        s.needs_extend = true;
+                    },
+                    else => {},
+                }
+                switch (x.source) {
+                    .virtual => |v| {
+                        const s = &info[v.int()];
+                        s.last_use = idx;
+                        s.use_count +|= 1;
+                        if (x.type.size > vreg_types[v.int()].size)
+                            s.needs_extend = true;
+                    },
+                    else => {},
+                }
+            },
+            .load_effective_address => |x| switch (x.base) {
+                .virtual => |v| {
+                    const s = &info[v.int()];
+                    s.last_use = idx;
+                    s.use_count +|= 1;
+                    s.needs_extend = true;
+                },
+                else => {},
+            },
+            .call => |c| {
+                if (n_calls < call_indices_buf.len) {
+                    call_indices_buf[n_calls] = idx;
+                }
+                n_calls += 1;
+                switch (c.callee) {
+                    .virtual => |v| {
+                        const s = &info[v.int()];
+                        s.last_use = idx;
+                        s.use_count +|= 1;
+                        s.needs_extend = true;
+                    },
+                    else => {},
+                }
+                if (c.structure_return_dest) |d| switch (d) {
+                    .virtual => |v| {
+                        const s = &info[v.int()];
+                        s.last_use = idx;
+                        s.use_count +|= 1;
+                        s.needs_extend = true;
+                    },
+                    else => {},
+                };
+                for (c.arguments) |a| switch (a.ref) {
+                    .virtual => |v| {
+                        const s = &info[v.int()];
+                        s.last_use = idx;
+                        s.use_count +|= 1;
+                        s.needs_extend = true;
+                    },
+                    else => {},
+                };
+            },
+        }
+    }
+
+    const finish_idx: u32 = @intCast(insts.len);
+    for (extra) |v| {
+        const s = &info[v.int()];
+        s.last_use = finish_idx;
+        s.use_count +|= 1;
+        s.needs_extend = true;
+    }
+
+    if (n_calls > 0) {
+        if (n_calls <= call_indices_buf.len) {
+            const calls = call_indices_buf[0..n_calls];
+            for (info) |*s| {
+                if (s.last_use == no_use) continue;
+                for (calls) |ci| {
+                    if (@as(i64, s.def_idx) < @as(i64, ci) and ci < s.last_use) {
+                        s.crosses_call = true;
+                        break;
+                    }
+                }
+            }
+        } else {
+            for (info) |*s| {
+                if (s.last_use == no_use) continue;
+                for (insts, 0..) |inst, i| {
+                    if (inst != .call) continue;
+                    const ci: u32 = @intCast(i);
+                    if (@as(i64, s.def_idx) < @as(i64, ci) and ci < s.last_use) {
+                        s.crosses_call = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    return info;
+}
+
 pub fn lastUse(
     allocator: std.mem.Allocator,
     insts: []const Inst,

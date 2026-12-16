@@ -30,6 +30,7 @@ test {
     // The file, not `Code`: the tests live beside the backend, and `Code`
     // is the shared builder instantiated from that file.
     _ = code_backend;
+    _ = asmb;
     // Encoding tests compare bytes. AArch64 and RISC-V parcels are
     // little-endian, same as this host, so they run here without executing
     // that code.

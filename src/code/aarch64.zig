@@ -197,11 +197,54 @@ pub fn outgoingBytes(args: []const common.Type, places: []const Place, sret: boo
 
 pub const Code = code_body.Code(@This());
 
+const callee_saved_regs = [_]Register{ .x19, .x20, .x21, .x22, .x23, .x24 };
+const alloc_gp_regs = [_]Register{ .x10, .x9, .x13, .x14, .x15, .x7, .x6, .x5, .x4, .x3, .x2, .x1, .x0 };
+const alloc_fp_regs = [_]Register{
+    .q0,  .q1,  .q2,  .q3,  .q4,  .q5,  .q6,  .q7,
+    .q17, .q18, .q19, .q20, .q21, .q22, .q23,
+};
+
+fn calleeSavedIndex(reg: Register) ?usize {
+    const r = reg.withBitSize(8);
+    for (callee_saved_regs, 0..) |cs, i| {
+        if (cs == r) return i;
+    }
+    return null;
+}
+
+fn isCalleeSaved(reg: Register) bool {
+    return calleeSavedIndex(reg) != null;
+}
+
+fn sameReturnAbi(a: common.Type, b: common.Type) bool {
+    if (a.size != b.size or a.class != b.class) return false;
+    if (a.size <= 2 and a.class == .int and a.signed != b.signed) return false;
+    if (a.class == .sse) return aarch64.hfaFieldCount(a) == aarch64.hfaFieldCount(b);
+    return true;
+}
+
+fn extendImmBits(bits: u64, ty: common.Type) u64 {
+    if (ty.class != .int) return bits;
+    return switch (ty.size) {
+        1 => if (ty.signed)
+            @bitCast(@as(i64, @as(i8, @bitCast(@as(u8, @truncate(bits))))))
+        else
+            bits & 0xFF,
+        2 => if (ty.signed)
+            @bitCast(@as(i64, @as(i16, @bitCast(@as(u16, @truncate(bits))))))
+        else
+            bits & 0xFFFF,
+        4 => bits & 0xFFFF_FFFF,
+        else => bits,
+    };
+}
+
 const Where = union(enum) {
     none,
     gp: Register,
     fp: Register,
     stack: i32,
+    frame_addr: i32,
 };
 
 pub const Slot = struct {
@@ -209,26 +252,112 @@ pub const Slot = struct {
     home: ?i32 = null,
     type: common.Type,
     is_object: bool = false,
+    pref_gp: ?Register = null,
+    pref_fp: ?Register = null,
 };
 
 pub const Lower = struct {
     assembler: *AssemblyBuilder,
     slots: []Slot,
-    last: []const u32,
+    info: []const ir.VRegInfo,
+    inst_count: u32 = 0,
+    return_type: common.Type = .void,
+    ret_value: ?Value = null,
+    sret_vreg: ?ir.VReg = null,
     instruction_idx: u32 = 0,
     local_offset: i32 = 0,
     scratch: ?i32 = null,
+    callee_saved_mask: u8 = 0,
+    cross_call_gp_count: u16 = 0,
+    has_incoming_stack: bool = false,
+    tail_called: bool = false,
 
     fn liveAfter(self: Lower, v: ir.VReg) bool {
-        return self.last[v.int()] > self.instruction_idx and self.last[v.int()] != ir.no_use;
+        const last = self.info[v.int()].last_use;
+        return last > self.instruction_idx and last != ir.no_use;
     }
 
     fn liveHere(self: Lower, v: ir.VReg) bool {
-        return self.last[v.int()] >= self.instruction_idx and self.last[v.int()] != ir.no_use;
+        const last = self.info[v.int()].last_use;
+        return last >= self.instruction_idx and last != ir.no_use;
     }
 
     fn used(self: Lower, v: ir.VReg) bool {
-        return self.last[v.int()] != ir.no_use;
+        return self.info[v.int()].last_use != ir.no_use;
+    }
+
+    fn wantsCalleeSaved(self: Lower, v: ir.VReg) bool {
+        const vi = self.info[v.int()];
+        const s = self.slots[v.int()];
+        if (!(vi.crosses_call and !vi.addr_taken and !s.is_object and s.type.class != .sse))
+            return false;
+        return vi.use_count >= 2 or self.cross_call_gp_count == 1;
+    }
+
+    pub fn analyzePreferences(self: *Lower, insts: []const ir.Inst) void {
+        var cross_gp: u16 = 0;
+        for (self.info, self.slots) |vi, s| {
+            if (vi.crosses_call and !vi.addr_taken and !s.is_object and s.type.class != .sse)
+                cross_gp += 1;
+        }
+        self.cross_call_gp_count = cross_gp;
+        for (insts) |inst| {
+            switch (inst) {
+                .call => |c| {
+                    switch (c.callee) {
+                        .virtual => |v| {
+                            if (!self.info[v.int()].crosses_call and self.slots[v.int()].pref_gp == null)
+                                self.slots[v.int()].pref_gp = callee_reg;
+                        },
+                        else => {},
+                    }
+                    var arg_types: [32]common.Type = undefined;
+                    for (c.arguments, 0..) |arg, i| arg_types[i] = arg.type;
+                    const sret = c.structure_return_dest != null and isStructureReturn(c.return_type);
+                    const places = classify(arg_types[0..c.arguments.len], sret);
+                    if (sret) switch (c.structure_return_dest.?) {
+                        .virtual => |v| {
+                            if (!self.info[v.int()].crosses_call and self.slots[v.int()].pref_gp == null)
+                                self.slots[v.int()].pref_gp = sret_reg;
+                        },
+                        else => {},
+                    };
+                    for (c.arguments, 0..) |arg, i| {
+                        const v = switch (arg.ref) {
+                            .virtual => |vr| vr,
+                            else => continue,
+                        };
+                        if (self.info[v.int()].crosses_call or self.slots[v.int()].is_object) continue;
+                        switch (places[i]) {
+                            .gp => |g| {
+                                if (self.slots[v.int()].pref_gp == null)
+                                    self.slots[v.int()].pref_gp = gp_regs[g];
+                            },
+                            .fp => |f| {
+                                if (self.slots[v.int()].pref_fp == null)
+                                    self.slots[v.int()].pref_fp = fp_regs[f];
+                            },
+                            .stack => {},
+                        }
+                    }
+                },
+                else => {},
+            }
+        }
+        if (self.ret_value) |r| {
+            if (r.location == .virtual) {
+                const v = r.location.virtual;
+                if (!self.info[v.int()].crosses_call and !self.slots[v.int()].is_object and !isStructureReturn(self.return_type)) {
+                    if (r.type.class == .sse) {
+                        if (self.slots[v.int()].pref_fp == null)
+                            self.slots[v.int()].pref_fp = fp_regs[0];
+                    } else {
+                        if (self.slots[v.int()].pref_gp == null)
+                            self.slots[v.int()].pref_gp = .x0;
+                    }
+                }
+            }
+        }
     }
 
     fn allocHome(self: *Lower, ty: common.Type) i32 {
@@ -276,6 +405,124 @@ pub const Lower = struct {
         return null;
     }
 
+    fn clearIfReg(self: *Lower, v: ir.VReg) void {
+        switch (self.slots[v.int()].where) {
+            .gp, .fp => self.slots[v.int()].where = .none,
+            else => {},
+        }
+    }
+
+    fn allocCalleeSaved(self: *Lower) ?Register {
+        for (callee_saved_regs, 0..) |r, idx| {
+            if (self.occupantGp(r)) |occ| {
+                if (self.liveHere(occ)) continue;
+                self.slots[occ.int()].where = .none;
+            }
+            self.callee_saved_mask |= @as(u8, 1) << @intCast(idx);
+            return r;
+        }
+        return null;
+    }
+
+    fn findFreeGp(self: *Lower, avoid1: ?Register, avoid2: ?Register, dead_src: ?ir.VReg) ?Register {
+        const a1 = if (avoid1) |r| r.withBitSize(8) else null;
+        const a2 = if (avoid2) |r| r.withBitSize(8) else null;
+        for (alloc_gp_regs) |r| {
+            if (a1 != null and r == a1.?) continue;
+            if (a2 != null and r == a2.?) continue;
+            if (self.occupantGp(r)) |occ| {
+                if (dead_src != null and occ == dead_src.?) return r;
+                if (self.liveHere(occ)) continue;
+                self.slots[occ.int()].where = .none;
+            }
+            return r;
+        }
+        return null;
+    }
+
+    fn findFreeFp(self: *Lower, avoid: ?Register) ?Register {
+        const av = if (avoid) |r| r.withBitSize(16) else null;
+        for (alloc_fp_regs) |r| {
+            if (av != null and r == av.?) continue;
+            if (self.occupantFp(r)) |occ| {
+                if (self.liveHere(occ)) continue;
+                self.slots[occ.int()].where = .none;
+            }
+            return r;
+        }
+        return null;
+    }
+
+    fn allocGp(self: *Lower, pref: ?Register, avoid: ?Register, dead_src: ?ir.VReg, protect: ?Register) !Register {
+        const av = if (avoid) |r| r.withBitSize(8) else null;
+        const prot = if (protect) |r| r.withBitSize(8) else null;
+        if (pref) |p_raw| {
+            const p = p_raw.withBitSize(8);
+            if (av == null or p != av.?) {
+                if (self.occupantGp(p)) |occ| {
+                    if ((dead_src != null and occ == dead_src.?) or !self.liveHere(occ)) {
+                        if (!(dead_src != null and occ == dead_src.?))
+                            self.slots[occ.int()].where = .none;
+                        return p;
+                    }
+                    if (self.wantsCalleeSaved(occ)) {
+                        if (self.allocCalleeSaved()) |cs| {
+                            try self.gpCopy(cs, p);
+                            self.bindGp(occ, cs);
+                            return p;
+                        }
+                    }
+                    if (self.slots[occ.int()].pref_gp) |occ_pref| {
+                        const op = occ_pref.withBitSize(8);
+                        if (op != p and (prot == null or op != prot.?)) {
+                            const free = if (self.occupantGp(op)) |o2| !self.liveHere(o2) else true;
+                            if (free) {
+                                if (self.occupantGp(op)) |o2| self.slots[o2.int()].where = .none;
+                                try self.gpCopy(op, p);
+                                self.bindGp(occ, op);
+                                return p;
+                            }
+                        }
+                    }
+                    if (self.findFreeGp(p, prot, null)) |bounce| {
+                        try self.gpCopy(bounce, p);
+                        self.bindGp(occ, bounce);
+                        return p;
+                    }
+                } else {
+                    return p;
+                }
+            }
+        }
+        if (self.findFreeGp(av, null, dead_src)) |r| return r;
+        const fallback: Register = if (av != null and av.? == tmp) tmp_ptr else tmp;
+        try self.takeGp(fallback);
+        return fallback;
+    }
+
+    fn allocFp(self: *Lower, pref: ?Register) !Register {
+        if (pref) |p_raw| {
+            const p = p_raw.withBitSize(16);
+            if (self.occupantFp(p)) |occ| {
+                if (!self.liveHere(occ)) {
+                    self.slots[occ.int()].where = .none;
+                    return p;
+                }
+                if (self.findFreeFp(p)) |bounce| {
+                    const bits = fpWidth(@max(self.slots[occ.int()].type.size, 1));
+                    try self.assembler.fmov(bounce.withBitSize(bits), p.withBitSize(bits));
+                    self.bindFp(occ, bounce);
+                    return p;
+                }
+            } else {
+                return p;
+            }
+        }
+        if (self.findFreeFp(null)) |r| return r;
+        try self.takeFp(fp_regs[0]);
+        return fp_regs[0];
+    }
+
     fn takeGp(self: *Lower, reg: Register) !void {
         if (self.occupantGp(reg)) |v| {
             if (self.liveHere(v))
@@ -315,40 +562,52 @@ pub const Lower = struct {
         try self.assembler.mov(dest.withBitSize(8), src.withBitSize(8));
     }
 
-    /// Sizes 1 and 2 have no `uxtb` in this builder, so the byte is stored
-    /// and reloaded. Signed integers reload with `ldrsb`/`ldrsh`; unsigned
-    /// stays `ldrb`/`ldrh`. Size 4 is `mov w, w` (zero-extends). Sizes 3, 5,
-    /// 6, and 7 are one register with a short tail: a 2-byte reload or
-    /// `mov w, w` would clear that tail.
+    /// Single-instruction register extension using `sxtb`/`sxth`/`uxtb`/`uxth`
+    /// (`SBFM`/`UBFM`) or `mov w, w` for size 4. Sizes 3, 5, 6, 7 are untouched.
     fn extendSmall(self: *Lower, reg: Register, ty: common.Type) !void {
         if (ty.class != .int) return;
-        if (ty.size == 4) {
-            const w = reg.withBitSize(4);
-            try self.assembler.mov(w, w);
-            return;
+        switch (ty.size) {
+            1 => if (ty.signed)
+                try self.assembler.sxtb(reg.withBitSize(8), reg.withBitSize(8))
+            else
+                try self.assembler.uxtb(reg.withBitSize(4), reg.withBitSize(4)),
+            2 => if (ty.signed)
+                try self.assembler.sxth(reg.withBitSize(8), reg.withBitSize(8))
+            else
+                try self.assembler.uxth(reg.withBitSize(4), reg.withBitSize(4)),
+            4 => {
+                const w = reg.withBitSize(4);
+                try self.assembler.mov(w, w);
+            },
+            else => {},
         }
-        if (ty.size != 1 and ty.size != 2) return;
-        const scratch = self.ensureScratch();
-        const n: usize = ty.size;
-        try self.storeAt(fp_reg, scratch, reg, n);
-        if (!ty.signed) {
-            try self.loadAt(reg, fp_reg, scratch, n);
-            return;
-        }
-        const where = try self.accessBase(fp_reg, scratch, n);
-        const wide = reg.withBitSize(8);
-        if (n == 1)
-            try self.assembler.ldrsb(wide, where[0], where[1])
-        else
-            try self.assembler.ldrsh(wide, where[0], where[1]);
     }
 
-    fn spill(self: *Lower, v: ir.VReg) !void {
+    fn emitFrameAddr(self: *Lower, dest: Register, disp: i32) !void {
+        const d = dest.withBitSize(8);
+        const mag: u32 = if (disp >= 0) @intCast(disp) else @intCast(-@as(i64, disp));
+        if (mag <= 0xfff or ((mag & 0xfff) == 0 and (mag >> 12) <= 0xfff)) {
+            try self.assembler.lea(d, fp_reg, disp);
+            return;
+        }
+        try self.assembler.mov_imm(addr_tmp, mag);
+        if (disp >= 0)
+            try self.assembler.add(d, fp_reg, addr_tmp)
+        else
+            try self.assembler.sub(d, fp_reg, addr_tmp);
+    }
+
+    fn spill(self: *Lower, v: ir.VReg) EmitError!void {
         const home = self.ensureHome(v);
         const ty = self.slots[v.int()].type;
         switch (self.slots[v.int()].where) {
             .gp => |r| try self.storeAt(fp_reg, home, r, @max(ty.size, 1)),
             .fp => |r| try self.storeFp(fp_reg, home, r, @max(ty.size, 1)),
+            .frame_addr => |d| {
+                try self.takeGp(tmp);
+                try self.emitFrameAddr(tmp, d);
+                try self.storeAt(fp_reg, home, tmp, 8);
+            },
             .stack, .none => {},
         }
         self.slots[v.int()].where = .{ .stack = home };
@@ -359,7 +618,18 @@ pub const Lower = struct {
             const v: ir.VReg = @fromBackingInt(@intCast(i));
             if (!self.liveAfter(v)) continue;
             switch (s.where) {
-                .gp, .fp => try self.spill(v),
+                .gp => |r| {
+                    if (isCalleeSaved(r)) continue;
+                    if (self.wantsCalleeSaved(v)) {
+                        if (self.allocCalleeSaved()) |cs| {
+                            try self.gpCopy(cs, r);
+                            self.bindGp(v, cs);
+                            continue;
+                        }
+                    }
+                    try self.spill(v);
+                },
+                .fp => try self.spill(v),
                 else => {},
             }
         }
@@ -368,7 +638,10 @@ pub const Lower = struct {
     fn clobberCallerSaved(self: *Lower) void {
         for (self.slots) |*s| {
             switch (s.where) {
-                .gp, .fp => s.where = if (s.home) |h| .{ .stack = h } else .none,
+                .gp => |r| if (!isCalleeSaved(r)) {
+                    s.where = if (s.home) |h| .{ .stack = h } else .none;
+                },
+                .fp => s.where = if (s.home) |h| .{ .stack = h } else .none,
                 else => {},
             }
         }
@@ -400,7 +673,8 @@ pub const Lower = struct {
                         self.slots[v.int()].where = .{ .stack = home };
                     } else {
                         self.bindGp(v, gp_regs[g]);
-                        try self.extendSmall(gp_regs[g], if (by_ptr) .pointer else ty);
+                        if (self.info[v.int()].needs_extend and !by_ptr)
+                            try self.extendSmall(gp_regs[g], ty);
                     }
                 },
                 .fp => |s| {
@@ -416,12 +690,39 @@ pub const Lower = struct {
                     }
                 },
                 .stack => |off| {
+                    self.has_incoming_stack = true;
                     const disp = incomingStackBase() + @as(i32, @intCast(off));
                     self.slots[v.int()].home = disp;
                     self.slots[v.int()].where = .{ .stack = disp };
                     if (by_ptr) self.slots[v.int()].is_object = false;
                 },
             }
+        }
+    }
+
+    const MemLoc = struct { base: Register, disp: i32 };
+
+    fn resolvePtr(self: *Lower, ref: ir.Ref, off: i32) !MemLoc {
+        switch (ref) {
+            .virtual => |v| switch (self.slots[v.int()].where) {
+                .frame_addr => |d| return .{ .base = fp_reg, .disp = d + off },
+                .gp => |r| return .{ .base = r.withBitSize(8), .disp = off },
+                else => {
+                    try self.takeGp(tmp_ptr);
+                    try self.loadVregToGp(tmp_ptr, v, 0);
+                    return .{ .base = tmp_ptr, .disp = off };
+                },
+            },
+            .immediate => |b| {
+                try self.takeGp(tmp_ptr);
+                try self.assembler.mov_imm(tmp_ptr, b);
+                return .{ .base = tmp_ptr, .disp = off };
+            },
+            .pointer => |p| {
+                try self.takeGp(tmp_ptr);
+                try self.assembler.mov_imm(tmp_ptr, @intFromPtr(p));
+                return .{ .base = tmp_ptr, .disp = off };
+            },
         }
     }
 
@@ -434,29 +735,79 @@ pub const Lower = struct {
             },
             .address_of => |i| {
                 const disp = try self.ensureInMemory(i.source);
-                try self.takeGp(tmp);
-                try self.assembler.lea(tmp, fp_reg, disp);
-                self.bindGp(i.destination, tmp);
+                self.slots[i.destination.int()].where = .{ .frame_addr = disp };
             },
             .load => |i| try self.emitLoad(i.destination, i.pointer, i.offset, i.type),
             .store => |i| {
-                try self.takeGp(tmp_ptr);
-                try self.loadRefTo(tmp_ptr, i.pointer);
-                try self.copyRefToMem(i.source, i.type, tmp_ptr, i.offset);
+                const loc = try self.resolvePtr(i.pointer, i.offset);
+                const needs_tmp = switch (i.source) {
+                    .virtual => |v| switch (self.slots[v.int()].where) {
+                        .gp, .fp => false,
+                        else => true,
+                    },
+                    .immediate, .pointer => true,
+                };
+                const base = if (needs_tmp and loc.base == tmp) blk: {
+                    try self.takeGp(tmp_ptr);
+                    try self.gpCopy(tmp_ptr, tmp);
+                    break :blk tmp_ptr;
+                } else loc.base;
+                try self.copyRefToMem(i.source, i.type, base, loc.disp);
             },
             .load_effective_address => |i| {
-                try self.takeGp(tmp_ptr);
-                try self.loadRefTo(tmp_ptr, i.base);
-                try self.takeGp(tmp);
-                try self.assembler.lea(tmp, tmp_ptr, i.offset);
-                self.bindGp(i.destination, tmp);
+                if (i.base == .virtual) {
+                    const bv = i.base.virtual;
+                    if (self.slots[bv.int()].where == .frame_addr) {
+                        const d = self.slots[bv.int()].where.frame_addr;
+                        self.slots[i.destination.int()].where = .{ .frame_addr = d + i.offset };
+                        return;
+                    }
+                }
+                const dead_base: ?ir.VReg = switch (i.base) {
+                    .virtual => |v| if (!self.liveAfter(v)) v else null,
+                    else => null,
+                };
+                const loc = try self.resolvePtr(i.base, i.offset);
+                const reg = if (self.wantsCalleeSaved(i.destination))
+                    self.allocCalleeSaved() orelse try self.allocGp(self.slots[i.destination.int()].pref_gp, null, dead_base, loc.base)
+                else
+                    try self.allocGp(self.slots[i.destination.int()].pref_gp, null, dead_base, loc.base);
+                try self.assembler.lea(reg, loc.base, loc.disp);
+                if (dead_base) |db| self.clearIfReg(db);
+                self.bindGp(i.destination, reg);
             },
             .call => |c| try self.emitCall(c),
         }
     }
 
+    fn canTailCall(self: Lower, c: ir.Inst.Call, outgoing: u32, sret: bool) bool {
+        if (self.instruction_idx + 1 != self.inst_count) return false;
+        if (c.arguments.len == 0) return false;
+        if (outgoing != 0 or self.local_offset != 0 or self.callee_saved_mask != 0 or self.has_incoming_stack)
+            return false;
+        if (self.return_type.size == 0) {
+            return c.return_type.size == 0 or sret;
+        }
+        if (isStructureReturn(self.return_type)) return false;
+        const dst = c.destination orelse return false;
+        const rv = self.ret_value orelse return false;
+        return rv.location == .virtual and rv.location.virtual == dst and sameReturnAbi(self.return_type, c.return_type);
+    }
+
+    fn vregUsedInCallArgs(v: ir.VReg, args: []const ir.Arg, sret_dest: ?ir.Ref) bool {
+        if (sret_dest) |d| switch (d) {
+            .virtual => |sv| if (sv == v) return true,
+            else => {},
+        };
+        for (args) |a| switch (a.ref) {
+            .virtual => |av| if (av == v) return true,
+            else => {},
+        };
+        return false;
+    }
+
     fn emitCall(self: *Lower, c: ir.Inst.Call) !void {
-        try self.materializeCallee(c.callee);
+        try self.materializeCallee(c.callee, c.arguments, c.structure_return_dest);
         try self.spillLiveAcrossCall();
 
         var arg_types: [32]common.Type = undefined;
@@ -466,9 +817,18 @@ pub const Lower = struct {
         const outgoing = outgoingBytes(arg_types[0..c.arguments.len], places[0..c.arguments.len], sret);
 
         if (outgoing > 0) try self.adjustSp(outgoing, true);
-        if (sret) try self.loadRefTo(sret_reg, c.structure_return_dest.?);
+        if (sret) {
+            try self.evictForDest(.{ .gp = sret_reg }, c.structure_return_dest.?, c.arguments);
+            try self.loadRefTo(sret_reg, c.structure_return_dest.?);
+        }
         for (c.arguments, 0..) |arg, i|
             try self.marshalArg(arg, places[i], c.arguments[i + 1 ..]);
+
+        if (self.canTailCall(c, outgoing, sret)) {
+            try self.assembler.br(callee_reg);
+            self.tail_called = true;
+            return;
+        }
 
         try self.assembler.blr(callee_reg);
         if (outgoing > 0) try self.adjustSp(outgoing, false);
@@ -477,13 +837,22 @@ pub const Lower = struct {
         if (c.destination) |dst| try self.bindCallResult(dst, c.return_type);
     }
 
-    fn materializeCallee(self: *Lower, callee: ir.Callee) !void {
+    fn materializeCallee(self: *Lower, callee: ir.Callee, args: []const ir.Arg, sret_dest: ?ir.Ref) !void {
         switch (callee) {
             .immediate => |p| {
                 try self.takeGp(callee_reg);
                 try self.assembler.mov_imm(callee_reg, @intFromPtr(p));
             },
-            .virtual => |v| try self.loadVregToGp(callee_reg, v, 0),
+            .virtual => |v| {
+                const already = switch (self.slots[v.int()].where) {
+                    .gp => |r| r.withBitSize(8) == callee_reg,
+                    else => false,
+                };
+                if (!already) try self.loadVregToGp(callee_reg, v, 0);
+                if (!self.liveAfter(v) and !vregUsedInCallArgs(v, args, sret_dest)) {
+                    self.clearIfReg(v);
+                }
+            },
         }
     }
 
@@ -558,14 +927,23 @@ pub const Lower = struct {
             return;
         }
         switch (dest) {
-            .gp => {
-                if (self.occupantGp(tmp_ptr)) |cur| {
-                    if (cur != v) try self.spill(cur);
+            .gp => |dreg| {
+                if (self.findFreeGp(dreg, null, null)) |bounce| {
+                    try self.gpCopy(bounce, dreg);
+                    self.bindGp(v, bounce);
+                } else {
+                    try self.spill(v);
                 }
-                try self.gpCopy(tmp_ptr, dest.gp);
-                self.bindGp(v, tmp_ptr);
             },
-            .fp => try self.spill(v),
+            .fp => |dreg| {
+                if (self.findFreeFp(dreg)) |bounce| {
+                    const bits = fpWidth(@max(self.slots[v.int()].type.size, 1));
+                    try self.assembler.fmov(bounce.withBitSize(bits), dreg.withBitSize(bits));
+                    self.bindFp(v, bounce);
+                } else {
+                    try self.spill(v);
+                }
+            },
             else => {},
         }
     }
@@ -578,13 +956,14 @@ pub const Lower = struct {
         switch (arg.ref) {
             .virtual => |v| {
                 const d = try self.ensureInMemory(v);
-                try self.assembler.lea(dest, fp_reg, d);
+                try self.emitFrameAddr(dest, d);
             },
             else => try self.loadRefTo(dest, arg.ref),
         }
     }
 
     fn bindCallResult(self: *Lower, dst: ir.VReg, ty: common.Type) !void {
+        if (!self.used(dst)) return;
         if (isObject(ty) or isStructureReturn(ty)) {
             const home = self.ensureHome(dst);
             self.slots[dst.int()].is_object = true;
@@ -596,8 +975,16 @@ pub const Lower = struct {
             self.bindFp(dst, fp_regs[0]);
             return;
         }
+        if (self.info[dst.int()].needs_extend)
+            try self.extendSmall(.x0, ty);
+        if (self.wantsCalleeSaved(dst)) {
+            if (self.allocCalleeSaved()) |cs| {
+                try self.gpCopy(cs, .x0);
+                self.bindGp(dst, cs);
+                return;
+            }
+        }
         self.bindGp(dst, .x0);
-        try self.extendSmall(.x0, ty);
     }
 
     fn storeReturnToDisp(self: *Lower, ty: common.Type, d: i32) !void {
@@ -614,29 +1001,55 @@ pub const Lower = struct {
         }
     }
 
+    fn loadGpTyped(self: *Lower, dest: Register, base: Register, disp: i32, ty: common.Type, size: usize) EmitError!void {
+        if (ty.class == .int and ty.signed and (size == 1 or size == 2)) {
+            const where = try self.accessBase(base, disp, size);
+            const wide = dest.withBitSize(8);
+            if (size == 1)
+                try self.assembler.ldrsb(wide, where[0], where[1])
+            else
+                try self.assembler.ldrsh(wide, where[0], where[1]);
+            return;
+        }
+        try self.loadAt(dest, base, disp, size);
+    }
+
     fn emitLoad(self: *Lower, dst: ir.VReg, ptr: ir.Ref, off: i32, ty: common.Type) !void {
-        try self.takeGp(tmp_ptr);
-        try self.loadRefTo(tmp_ptr, ptr);
+        const dead_ptr: ?ir.VReg = switch (ptr) {
+            .virtual => |v| if (!self.liveAfter(v)) v else null,
+            else => null,
+        };
+        const loc = try self.resolvePtr(ptr, off);
         self.slots[dst.int()].type = ty;
         if (isObject(ty)) {
+            const base = if (loc.base == tmp) blk: {
+                try self.takeGp(tmp_ptr);
+                try self.gpCopy(tmp_ptr, tmp);
+                break :blk tmp_ptr;
+            } else loc.base;
             const home = self.ensureHome(dst);
             self.slots[dst.int()].is_object = true;
-            try self.copyMem(tmp_ptr, off, fp_reg, home, ty.size);
+            try self.copyMem(base, loc.disp, fp_reg, home, ty.size);
             self.slots[dst.int()].where = .{ .stack = home };
+            if (dead_ptr) |dp| self.clearIfReg(dp);
         } else if (ty.class == .sse) {
-            try self.takeFp(fp_regs[0]);
-            try self.loadFp(fp_regs[0], tmp_ptr, off, @max(ty.size, 1));
-            self.bindFp(dst, fp_regs[0]);
+            const reg = try self.allocFp(self.slots[dst.int()].pref_fp);
+            try self.loadFp(reg, loc.base, loc.disp, @max(ty.size, 1));
+            if (dead_ptr) |dp| self.clearIfReg(dp);
+            self.bindFp(dst, reg);
         } else {
-            try self.takeGp(tmp);
-            try self.loadAt(tmp, tmp_ptr, off, @max(ty.size, 1));
-            if (ty.signed and ty.size <= 2) try self.extendSmall(tmp, ty);
-            self.bindGp(dst, tmp);
+            const reg = if (self.wantsCalleeSaved(dst))
+                self.allocCalleeSaved() orelse try self.allocGp(self.slots[dst.int()].pref_gp, null, dead_ptr, loc.base)
+            else
+                try self.allocGp(self.slots[dst.int()].pref_gp, null, dead_ptr, loc.base);
+            try self.loadGpTyped(reg, loc.base, loc.disp, ty, @max(ty.size, 1));
+            if (dead_ptr) |dp| self.clearIfReg(dp);
+            self.bindGp(dst, reg);
         }
     }
 
     pub fn emitReturn(self: *Lower, return_type: common.Type, ret: ?Value, sret_vreg: ?ir.VReg) !void {
-        if (return_type.size == 0) return;
+        if (self.tail_called or return_type.size == 0) return;
         const v = ret.?;
         if (isStructureReturn(return_type)) {
             const dest = sret_vreg orelse return error.MissingReturnValue;
@@ -666,17 +1079,69 @@ pub const Lower = struct {
     /// `sub sp, sp, #16; stp x29, x30, [sp]; mov x29, sp` makes [x29 + 16]
     /// the first stack argument. Locals are negative displacements from x29.
     pub fn wrapFrame(self: *Lower) !void {
+        if (self.tail_called) return;
         const a = self.assembler.allocator;
         const emitted = try self.assembler.array.toOwnedSlice(a);
         defer a.free(emitted);
 
-        self.assembler.array = try std.ArrayList(Instruction).initCapacity(a, emitted.len + 8);
+        var cs_list: [callee_saved_regs.len]Register = undefined;
+        var cs_count: usize = 0;
+        for (callee_saved_regs, 0..) |r, idx| {
+            if ((self.callee_saved_mask & (@as(u8, 1) << @intCast(idx))) != 0) {
+                cs_list[cs_count] = r;
+                cs_count += 1;
+            }
+        }
+        const local_size: usize = @intCast(-self.local_offset);
+
+        // Fast path: 1 callee-saved reg, no stack locals, no incoming stack args.
+        // Pair `cs` with `x30` in one 16-byte slot without setting up `x29`.
+        if (local_size == 0 and !self.has_incoming_stack and cs_count == 1) {
+            self.assembler.array = try std.ArrayList(Instruction).initCapacity(a, emitted.len + 6);
+            try self.adjustSp(16, true);
+            try self.assembler.stp(cs_list[0], .x30, .sp, 0);
+            try self.assembler.appendInsnSlice(emitted);
+            try self.assembler.ldp(cs_list[0], .x30, .sp, 0);
+            try self.adjustSp(16, false);
+            try self.assembler.ret();
+            return;
+        }
+
+        self.assembler.array = try std.ArrayList(Instruction).initCapacity(a, emitted.len + cs_count * 2 + 10);
         try self.adjustSp(16, true);
         try self.assembler.stp(fp_reg, .x30, .sp, 0);
         try self.assembler.mov(fp_reg, .sp);
-        const frame: u32 = @intCast(std.mem.Alignment.@"16".forward(@as(usize, @intCast(-self.local_offset))));
+        const frame: u32 = @intCast(std.mem.Alignment.@"16".forward(local_size + cs_count * 8));
         if (frame > 0) try self.adjustSp(frame, true);
+        var k: usize = 0;
+        while (k < cs_count) {
+            const off1 = -@as(i32, @intCast(local_size + (k + 1) * 8));
+            if (k + 1 < cs_count) {
+                const off2 = off1 - 8;
+                if (off2 >= -512 and off2 <= 504) {
+                    try self.assembler.stp(cs_list[k + 1], cs_list[k], fp_reg, off2);
+                    k += 2;
+                    continue;
+                }
+            }
+            try self.storeGp(fp_reg, off1, cs_list[k], 8);
+            k += 1;
+        }
         try self.assembler.appendInsnSlice(emitted);
+        k = 0;
+        while (k < cs_count) {
+            const off1 = -@as(i32, @intCast(local_size + (k + 1) * 8));
+            if (k + 1 < cs_count) {
+                const off2 = off1 - 8;
+                if (off2 >= -512 and off2 <= 504) {
+                    try self.assembler.ldp(cs_list[k + 1], cs_list[k], fp_reg, off2);
+                    k += 2;
+                    continue;
+                }
+            }
+            try self.loadGp(cs_list[k], fp_reg, off1, 8);
+            k += 1;
+        }
         try self.assembler.mov(.sp, fp_reg);
         try self.assembler.ldp(fp_reg, .x30, .sp, 0);
         try self.adjustSp(16, false);
@@ -744,23 +1209,29 @@ pub const Lower = struct {
             .gp => |r| {
                 std.debug.assert(word == 0);
                 try self.gpCopy(dest, r);
-                if (word == 0) try self.extendSmall(dest, ty);
+            },
+            .frame_addr => |d| {
+                std.debug.assert(word == 0);
+                try self.emitFrameAddr(dest, d);
             },
             .stack => |d| {
-                try self.loadAt(dest, fp_reg, d + add, @max(size, 1));
-                if (word == 0 and ty.signed and ty.size <= 2) try self.extendSmall(dest, ty);
+                if (word == 0)
+                    try self.loadGpTyped(dest, fp_reg, d + add, ty, @max(size, 1))
+                else
+                    try self.loadAt(dest, fp_reg, d + add, @max(size, 1));
             },
             .fp => |r| {
                 std.debug.assert(word == 0);
-                const scratch = self.ensureScratch();
-                try self.storeFp(fp_reg, scratch, r, @max(ty.size, 1));
-                try self.loadAt(dest, fp_reg, scratch, @max(ty.size, 1));
+                const bits = fpWidth(@max(ty.size, 1));
+                try self.assembler.fmovToGp(dest.withBitSize(bits), r.withBitSize(bits));
             },
             .none => {
                 std.debug.assert(self.used(v));
                 try self.spill(v);
-                try self.loadAt(dest, fp_reg, self.slots[v.int()].home.? + add, @max(size, 1));
-                if (word == 0 and ty.signed and ty.size <= 2) try self.extendSmall(dest, ty);
+                if (word == 0)
+                    try self.loadGpTyped(dest, fp_reg, self.slots[v.int()].home.? + add, ty, @max(size, 1))
+                else
+                    try self.loadAt(dest, fp_reg, self.slots[v.int()].home.? + add, @max(size, 1));
             },
         }
     }
@@ -771,8 +1242,7 @@ pub const Lower = struct {
             .immediate => |bits| {
                 std.debug.assert(word == 0);
                 try self.takeGp(dest);
-                try self.assembler.mov_imm(dest, bits);
-                try self.extendSmall(dest, arg.type);
+                try self.assembler.mov_imm(dest, extendImmBits(bits, arg.type));
             },
             .pointer => |p| {
                 std.debug.assert(word == 0);
@@ -785,6 +1255,7 @@ pub const Lower = struct {
     fn loadMemberToFp(self: *Lower, dest: Register, arg: ir.Arg, word: usize) !void {
         const size = memberSize(arg.type, word);
         const add = memberOff(arg.type, word);
+        const bits = fpWidth(size);
         switch (arg.ref) {
             .virtual => |v| switch (self.slots[v.int()].where) {
                 .fp => |r| {
@@ -793,21 +1264,32 @@ pub const Lower = struct {
                 },
                 .stack => |d| try self.loadFp(dest, fp_reg, d + add, size),
                 .gp => |r| {
-                    const scratch = self.ensureScratch();
-                    try self.storeAt(fp_reg, scratch, r, @max(self.slots[v.int()].type.size, 1));
-                    try self.loadFp(dest, fp_reg, scratch, size);
+                    try self.takeFp(dest);
+                    try self.assembler.fmovFromGp(dest.withBitSize(bits), r.withBitSize(bits));
                 },
+                .frame_addr => unreachable,
                 .none => {
                     try self.spill(v);
                     try self.loadMemberToFp(dest, arg, word);
                 },
             },
-            .immediate => |bits| {
-                try self.takeGp(tmp);
-                try self.assembler.mov_imm(tmp, bits);
-                const scratch = self.ensureScratch();
-                try self.storeAt(fp_reg, scratch, tmp, @max(size, 1));
-                try self.loadFp(dest, fp_reg, scratch, size);
+            .immediate => |raw_bits| {
+                try self.takeFp(dest);
+                if (raw_bits == 0) {
+                    try self.assembler.fmovFromGp(dest.withBitSize(bits), .zr);
+                    return;
+                }
+                const scratch_gp = self.findFreeGp(null, null, null) orelse blk: {
+                    try self.takeGp(tmp);
+                    break :blk tmp;
+                };
+                if (bits == 4) {
+                    try self.assembler.mov_imm(scratch_gp.withBitSize(4), raw_bits & 0xFFFF_FFFF);
+                    try self.assembler.fmovFromGp(dest.withBitSize(4), scratch_gp.withBitSize(4));
+                } else {
+                    try self.assembler.mov_imm(scratch_gp.withBitSize(8), raw_bits);
+                    try self.assembler.fmovFromGp(dest.withBitSize(8), scratch_gp.withBitSize(8));
+                }
             },
             .pointer => unreachable,
         }
@@ -823,8 +1305,15 @@ pub const Lower = struct {
     }
 
     fn copyMem(self: *Lower, src_base: Register, src_off: i32, dst_base: Register, dst_off: i32, size: usize) !void {
-        try self.takeGp(tmp);
         var done: usize = 0;
+        while (size - done >= 16) : (done += 16) {
+            const sd = src_off + @as(i32, @intCast(done));
+            const dd = dst_off + @as(i32, @intCast(done));
+            try self.loadFp(fp_tmp, src_base, sd, 16);
+            try self.storeFp(dst_base, dd, fp_tmp, 16);
+        }
+        if (done >= size) return;
+        try self.takeGp(tmp);
         while (done < size) {
             const left = size - done;
             const chunk: usize = if (left >= 8) 8 else if (left >= 4) 4 else if (left >= 2) 2 else 1;
@@ -842,6 +1331,11 @@ pub const Lower = struct {
                 .stack => |d| try self.copyMem(fp_reg, d, dst_base, dst_off, @max(ty.size, 1)),
                 .gp => |r| try self.storeAt(dst_base, dst_off, r, @max(ty.size, 1)),
                 .fp => |r| try self.storeFp(dst_base, dst_off, r, @max(ty.size, 1)),
+                .frame_addr => |d| {
+                    try self.takeGp(tmp);
+                    try self.emitFrameAddr(tmp, d);
+                    try self.storeAt(dst_base, dst_off, tmp, 8);
+                },
                 .none => {
                     try self.spill(v);
                     try self.copyRefToMem(ref, ty, dst_base, dst_off);
@@ -878,7 +1372,16 @@ pub const Lower = struct {
     fn accessBase(self: *Lower, base: Register, disp: i32, size: usize) EmitError!struct { Register, i32 } {
         if (offsetFits(size, disp)) return .{ base, disp };
         try self.takeGp(addr_tmp);
-        try self.assembler.lea(addr_tmp, base, disp);
+        const mag: u32 = if (disp >= 0) @intCast(disp) else @intCast(-@as(i64, disp));
+        if (mag <= 0xfff or ((mag & 0xfff) == 0 and (mag >> 12) <= 0xfff)) {
+            try self.assembler.lea(addr_tmp, base, disp);
+        } else {
+            try self.assembler.mov_imm(addr_tmp, mag);
+            if (disp >= 0)
+                try self.assembler.add(addr_tmp, base, addr_tmp)
+            else
+                try self.assembler.sub(addr_tmp, base, addr_tmp);
+        }
         return .{ addr_tmp, 0 };
     }
 

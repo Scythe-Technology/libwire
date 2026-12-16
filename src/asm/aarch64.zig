@@ -186,6 +186,12 @@ pub const AssemblyBuilder = struct {
         /// `fmov` s/d, or `mov Vd.16B, Vn.16B` for q. Width comes from the
         /// register's operand size, so `w` is S and `x` is D.
         fmov: struct { Register, Register },
+        fmov_from_gp: struct { Register, Register },
+        fmov_to_gp: struct { Register, Register },
+        sxtb: struct { Register, Register },
+        sxth: struct { Register, Register },
+        uxtb: struct { Register, Register },
+        uxth: struct { Register, Register },
         add: struct { Register, Register, Register },
         sub: struct { Register, Register, Register },
         /// Last field is the `lsl #12` shift on the imm12. Bit 22 in the
@@ -402,6 +408,36 @@ pub const AssemblyBuilder = struct {
             try writeInsn(writer, instr);
         }
 
+        inline fn emitFmovFromGp(writer: *std.Io.Writer, rd: Register, rn: Register) !void {
+            if (rd == .sp or rd == .zr or rd == .lr or rn == .sp)
+                return error.UnsupportedRegisterSize;
+            const src = try gpOperand(rn);
+            const sz = rd.toOperandSize();
+            if (sz != 4 and sz != 8) return error.UnsupportedRegisterSize;
+            if (src.wide) |w| {
+                if ((sz == 8) != w) return error.UnsupportedRegisterSize;
+            }
+            const base: u32 = if (sz == 8) 0x9E670000 else 0x1E270000;
+            try writeInsn(writer, base | (@as(u32, src.idx) << 5) | rd.toInt());
+        }
+
+        inline fn emitFmovToGp(writer: *std.Io.Writer, rd: Register, rn: Register) !void {
+            if (rn == .sp or rn == .zr or rn == .lr or rd == .sp or rd == .zr)
+                return error.UnsupportedRegisterSize;
+            const dst = try gpOperand(rd);
+            const sz = rn.toOperandSize();
+            if (sz != 4 and sz != 8) return error.UnsupportedRegisterSize;
+            if (dst.wide != (sz == 8)) return error.UnsupportedRegisterSize;
+            const base: u32 = if (sz == 8) 0x9E660000 else 0x1E260000;
+            try writeInsn(writer, base | (@as(u32, rn.toInt()) << 5) | dst.idx);
+        }
+
+        inline fn emitExtend(writer: *std.Io.Writer, base: u32, rd: Register, rn: Register) !void {
+            const d = try dataIndex(rd);
+            const n = try dataIndex(rn);
+            try writeInsn(writer, base | (@as(u32, n) << 5) | d);
+        }
+
         inline fn emitAddSubReg(writer: *std.Io.Writer, subtract: bool, rd: Register, rn: Register, rm: Register) !void {
             // Shifted-register ADD cannot encode SP (31 would be ZR). Use add_imm.
             if (rd == .sp or rn == .sp or rm == .sp) return error.UnsupportedRegisterSize;
@@ -480,6 +516,12 @@ pub const AssemblyBuilder = struct {
                 .mov => |i| try emitMov(writer, i[0], i[1]),
                 .mov_imm => |i| try emitMovImm(writer, i[0], i[1]),
                 .fmov => |i| try emitFmov(writer, i[0], i[1]),
+                .fmov_from_gp => |i| try emitFmovFromGp(writer, i[0], i[1]),
+                .fmov_to_gp => |i| try emitFmovToGp(writer, i[0], i[1]),
+                .sxtb => |i| try emitExtend(writer, 0x93401C00, i[0], i[1]),
+                .sxth => |i| try emitExtend(writer, 0x93403C00, i[0], i[1]),
+                .uxtb => |i| try emitExtend(writer, 0x53001C00, i[0], i[1]),
+                .uxth => |i| try emitExtend(writer, 0x53003C00, i[0], i[1]),
                 .add => |i| try emitAddSubReg(writer, false, i[0], i[1], i[2]),
                 .sub => |i| try emitAddSubReg(writer, true, i[0], i[1], i[2]),
                 .add_imm => |i| try emitAddSubImm(writer, false, i[0], i[1], i[2], i[3]),
@@ -498,7 +540,7 @@ pub const AssemblyBuilder = struct {
                 .str, .ldr, .strb, .ldrb, .strh, .ldrh, .ldrsb, .ldrsh, .str_fp, .ldr_fp => |i| {
                     std.debug.print("{s} {s}, [{s}, #{d}]\n", .{ @tagName(self), @tagName(i[0]), @tagName(i[1]), i[2] });
                 },
-                .mov, .fmov => |i| std.debug.print("{s} {s}, {s}\n", .{ @tagName(self), @tagName(i[0]), @tagName(i[1]) }),
+                .mov, .fmov, .fmov_from_gp, .fmov_to_gp, .sxtb, .sxth, .uxtb, .uxth => |i| std.debug.print("{s} {s}, {s}\n", .{ @tagName(self), @tagName(i[0]), @tagName(i[1]) }),
                 .mov_imm => |i| std.debug.print("mov {s}, #0x{x}\n", .{ @tagName(i[0]), i[1] }),
                 .add, .sub => |i| std.debug.print("{s} {s}, {s}, {s}\n", .{ @tagName(self), @tagName(i[0]), @tagName(i[1]), @tagName(i[2]) }),
                 .add_imm, .sub_imm => |i| {
@@ -578,6 +620,30 @@ pub const AssemblyBuilder = struct {
 
     pub fn fmov(self: *AssemblyBuilder, rd: Register, rn: Register) !void {
         try self.commit(.{ .fmov = .{ rd, rn } });
+    }
+
+    pub fn fmovFromGp(self: *AssemblyBuilder, rd: Register, rn: Register) !void {
+        try self.commit(.{ .fmov_from_gp = .{ rd, rn } });
+    }
+
+    pub fn fmovToGp(self: *AssemblyBuilder, rd: Register, rn: Register) !void {
+        try self.commit(.{ .fmov_to_gp = .{ rd, rn } });
+    }
+
+    pub fn sxtb(self: *AssemblyBuilder, rd: Register, rn: Register) !void {
+        try self.commit(.{ .sxtb = .{ rd, rn } });
+    }
+
+    pub fn sxth(self: *AssemblyBuilder, rd: Register, rn: Register) !void {
+        try self.commit(.{ .sxth = .{ rd, rn } });
+    }
+
+    pub fn uxtb(self: *AssemblyBuilder, rd: Register, rn: Register) !void {
+        try self.commit(.{ .uxtb = .{ rd, rn } });
+    }
+
+    pub fn uxth(self: *AssemblyBuilder, rd: Register, rn: Register) !void {
+        try self.commit(.{ .uxth = .{ rd, rn } });
     }
 
     pub fn add(self: *AssemblyBuilder, rd: Register, rn: Register, rm: Register) !void {
@@ -1236,6 +1302,29 @@ test "aarch64 AssemblyBuilder mov_imm" {
     });
     try std.testing.expectError(error.ImmediateOutOfRange, code.mov_imm(.w0, 0x1_0000_0000));
     try std.testing.expectError(error.UnsupportedRegisterSize, code.mov_imm(.q0, 1));
+}
+
+test "aarch64 AssemblyBuilder extend and gp-fp fmov" {
+    var code = try AssemblyBuilder.initCapacity(std.testing.allocator, 8);
+    defer code.deinit();
+    try code.sxtb(.x0, .x0);
+    try code.sxth(.x1, .x2);
+    try code.uxtb(.w0, .w0);
+    try code.uxth(.w3, .w4);
+    try code.fmovFromGp(.x0, .zr);
+    try code.fmovFromGp(.w1, .w2);
+    try code.fmovToGp(.x3, .x4);
+    try code.fmovToGp(.w5, .w6);
+    try expectBytes(&code, &.{
+        0x00, 0x1c, 0x40, 0x93, // sxtb x0, w0
+        0x41, 0x3c, 0x40, 0x93, // sxth x1, w2
+        0x00, 0x1c, 0x00, 0x53, // uxtb w0, w0
+        0x83, 0x3c, 0x00, 0x53, // uxth w3, w4
+        0xe0, 0x03, 0x67, 0x9e, // fmov d0, xzr
+        0x41, 0x00, 0x27, 0x1e, // fmov s1, w2
+        0x83, 0x00, 0x66, 0x9e, // fmov x3, d4
+        0xc5, 0x00, 0x26, 0x1e, // fmov w5, s6
+    });
 }
 
 test "aarch64 AssemblyBuilder loads and stores" {

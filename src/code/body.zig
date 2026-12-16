@@ -283,8 +283,8 @@ pub fn Code(comptime Backend: type) type {
                 n_extra += 1;
             }
 
-            const last = try ir.lastUse(a, self.instructions.items, self.vreg_types.items.len, extra_buf[0..n_extra]);
-            defer a.free(last);
+            const info = try ir.analyze(a, self.instructions.items, self.vreg_types.items, extra_buf[0..n_extra]);
+            defer a.free(info);
 
             const slots = try a.alloc(Backend.Slot, self.vreg_types.items.len);
             defer a.free(slots);
@@ -298,8 +298,13 @@ pub fn Code(comptime Backend: type) type {
             var l: Backend.Lower = .{
                 .assembler = &self.assembler,
                 .slots = slots,
-                .last = last,
+                .info = info,
+                .inst_count = @intCast(self.instructions.items.len),
+                .return_type = self.return_type,
+                .ret_value = self.@"return",
+                .sret_vreg = self.structure_return_vreg,
             };
+            l.analyzePreferences(self.instructions.items);
             try l.bindIncoming(self.param_types, self.param_values, self.structure_return_vreg, isStructureReturn(self.return_type));
 
             for (self.instructions.items, 0..) |inst, i| {
