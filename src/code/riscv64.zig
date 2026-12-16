@@ -289,6 +289,7 @@ fn extendImmBits(bits: u64, ty: common.Type) u64 {
             @bitCast(@as(i64, @as(i16, @bitCast(@as(u16, @truncate(bits))))))
         else
             bits & 0xFFFF,
+        4 => @bitCast(@as(i64, @as(i32, @bitCast(@as(u32, @truncate(bits)))))),
         else => bits,
     };
 }
@@ -2201,4 +2202,28 @@ test "riscv64 code two sequential calls without locals keep frame" {
     ctx.seen = 0;
     f();
     try std.testing.expectEqual(@as(f32, 3.5), ctx.seen);
+}
+
+test "riscv64 code negative i32 immediate sign-extends to 64 bits" {
+    try requireRiscv();
+    const allocator = std.testing.allocator;
+    const widen = struct {
+        fn inner(x: i32) callconv(.c) i64 {
+            return @as(i64, x) *% 3;
+        }
+    }.inner;
+
+    var c = try Code.init(allocator, &.{}, .int64);
+    defer c.deinit();
+    const neg: i32 = -123456789;
+    const r = try c.call(.imm(@ptrCast(&widen)), &.{.imm(.int32, @as(u32, @bitCast(neg)))}, .int64);
+
+    const bytes = try c.compileAlloc(allocator, r);
+    defer allocator.free(bytes);
+    const dynm = try mem.Block.initWithBytes(bytes);
+    defer dynm.deinit();
+    try dynm.executable();
+
+    const f: *const fn () callconv(.c) i64 = @ptrCast(dynm.buffer);
+    try std.testing.expectEqual(widen(neg), f());
 }

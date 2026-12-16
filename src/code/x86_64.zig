@@ -240,6 +240,7 @@ fn extendImmBits(bits: u64, ty: common.Type) u64 {
             @bitCast(@as(i64, @as(i16, @bitCast(@as(u16, @truncate(bits))))))
         else
             bits & 0xFFFF,
+        4 => bits & 0xFFFF_FFFF,
         else => bits,
     };
 }
@@ -1127,6 +1128,7 @@ pub const Lower = struct {
         switch (arg.ref) {
             .virtual => |v| {
                 const d = try self.ensureInMemory(v);
+                try self.takeGp(dest);
                 try self.assembler.lea(dest, .rbp, d);
             },
             else => try self.loadRefTo(dest, arg.ref),
@@ -1331,8 +1333,14 @@ pub const Lower = struct {
     fn loadRefTo(self: *Lower, dest: Register, ref: ir.Ref) !void {
         switch (ref) {
             .virtual => |v| try self.loadVregToGp(dest, v, 0),
-            .immediate => |b| try self.loadImm(dest, b),
-            .pointer => |p| try self.loadImm(dest, @intFromPtr(p)),
+            .immediate => |b| {
+                try self.takeGp(dest);
+                try self.loadImm(dest, b);
+            },
+            .pointer => |p| {
+                try self.takeGp(dest);
+                try self.loadImm(dest, @intFromPtr(p));
+            },
         }
     }
 
@@ -1372,10 +1380,12 @@ pub const Lower = struct {
             .virtual => |v| try self.loadVregToGp(dest, v, word),
             .immediate => |bits| {
                 std.debug.assert(word == 0);
+                try self.takeGp(dest);
                 try self.loadImm(dest, extendImmBits(bits, arg.type));
             },
             .pointer => |p| {
                 std.debug.assert(word == 0);
+                try self.takeGp(dest);
                 try self.loadImm(dest, @intFromPtr(p));
             },
         }
@@ -1384,6 +1394,14 @@ pub const Lower = struct {
     fn loadEightbyteToSse(self: *Lower, dest: Register, arg: ir.Arg, word: usize) !void {
         const add: i32 = @intCast(word * 8);
         const scalar_ss = arg.type.size == 4 and word == 0;
+        const already_here = switch (arg.ref) {
+            .virtual => |v| switch (self.slots[v.int()].where) {
+                .sse => |r| word == 0 and r == dest,
+                else => false,
+            },
+            else => false,
+        };
+        if (!already_here) try self.takeSse(dest);
         switch (arg.ref) {
             .virtual => |v| switch (self.slots[v.int()].where) {
                 .sse => |r| {
@@ -2801,4 +2819,39 @@ test "code six u32 loads into r8/r9 zero-extend without reading 8 bytes" {
     };
     const f: *const fn (*const anyopaque) callconv(.c) u64 = @ptrCast(dynm.buffer);
     try std.testing.expectEqual(@as(u64, 21), f(@ptrCast(&slots_mem)));
+}
+
+test "code stack immediate arg preserves live rax for later stack arg" {
+    const allocator = std.testing.allocator;
+    const ctx = struct {
+        fn make() callconv(.c) i64 {
+            return 0x1122_3344_5566_7788;
+        }
+        fn take8(a0: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64, a6: i64, a7: i64) callconv(.c) i64 {
+            return a0 +% a1 *% 2 +% a2 *% 3 +% a3 *% 5 +% a4 *% 7 +% a5 *% 11 +% a6 *% 13 +% a7 *% 17;
+        }
+    };
+
+    var c = try Code.init(allocator, &.{}, .int64);
+    defer c.deinit();
+
+    // Result `v` stays live in `rax` going into `take8`, where arg 6 is a
+    // stack immediate (scratch `rax`) and arg 7 reuses `v`.
+    const v = (try c.call(.imm(@ptrCast(&ctx.make)), &.{}, .int64)).?;
+    const r = try c.call(.imm(@ptrCast(&ctx.take8)), &.{
+        .imm(.int64, 1),
+        v,
+        .imm(.int64, 2),
+        .imm(.int64, 3),
+        .imm(.int64, 4),
+        .imm(.int64, 5),
+        .imm(.int64, 0x0102_0304_0506_0708),
+        v,
+    }, .int64);
+
+    const dynm = try execCode(&c, r);
+    defer dynm.deinit();
+    const f: *const fn () callconv(.c) i64 = @ptrCast(dynm.buffer);
+    const mv = ctx.make();
+    try std.testing.expectEqual(ctx.take8(1, mv, 2, 3, 4, 5, 0x0102_0304_0506_0708, mv), f());
 }

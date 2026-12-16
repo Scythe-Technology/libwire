@@ -31,6 +31,7 @@ const tmp_ptr = Register.x9;
 const tmp = Register.x10;
 const callee_reg = Register.x11;
 const addr_tmp = Register.x12;
+const piece_tmp = Register.x16;
 const sret_reg = Register.x8;
 /// Caller-saved and outside v0–v7, so a stack store can use it without
 /// clobbering an FP argument that has not been consumed yet. v8–v15 are
@@ -980,6 +981,7 @@ pub const Lower = struct {
         switch (arg.ref) {
             .virtual => |v| {
                 const d = try self.ensureInMemory(v);
+                try self.takeGp(dest);
                 try self.emitFrameAddr(dest, d);
             },
             else => try self.loadRefTo(dest, arg.ref),
@@ -1409,9 +1411,8 @@ pub const Lower = struct {
         return .{ addr_tmp, 0 };
     }
 
-    /// x12 is not a user binding. Piece copies of 3/5/6/7 bytes use it, and
-    /// those frame offsets fit a load/store immediate so `accessBase` does
-    /// not also need x12.
+    /// x12 (`addr_tmp`) computes out-of-range offsets; x16 (`piece_tmp`) is
+    /// separate so 3/5/6/7-byte piece transfers work at any frame displacement.
     fn loadGp(self: *Lower, dest: Register, base: Register, disp: i32, size: usize) EmitError!void {
         const where = try self.accessBase(base, disp, size);
         switch (size) {
@@ -1440,15 +1441,14 @@ pub const Lower = struct {
         dst_disp: i32,
         size: usize,
     ) EmitError!void {
-        const piece = addr_tmp;
         var left = size;
         var off: usize = 0;
         while (left > 0) {
             const n: usize = if (left >= 4) 4 else if (left >= 2) 2 else 1;
             const s = src_disp + @as(i32, @intCast(off));
             const d = dst_disp + @as(i32, @intCast(off));
-            try self.loadGp(piece, src_base, s, n);
-            try self.storeGp(dst_base, d, piece, n);
+            try self.loadGp(piece_tmp, src_base, s, n);
+            try self.storeGp(dst_base, d, piece_tmp, n);
             off += n;
             left -= n;
         }
@@ -1458,9 +1458,8 @@ pub const Lower = struct {
         switch (size) {
             3, 5, 6, 7 => {
                 const scratch = self.ensureScratch();
-                try self.takeGp(addr_tmp);
-                try self.assembler.mov_imm(addr_tmp, 0);
-                try self.storeGp(fp_reg, scratch, addr_tmp, 8);
+                try self.assembler.mov_imm(piece_tmp, 0);
+                try self.storeGp(fp_reg, scratch, piece_tmp, 8);
                 try self.xferPieces(base, disp, fp_reg, scratch, size);
                 try self.loadGp(dest, fp_reg, scratch, 8);
             },
@@ -2034,4 +2033,36 @@ test "aarch64 code two sequential calls without locals keep frame" {
     ctx.seen = 0;
     f();
     try std.testing.expectEqual(@as(f32, 3.5), ctx.seen);
+}
+
+test "aarch64 code large frame odd-sized struct spill and reload" {
+    try requireAarch64();
+    const allocator = std.testing.allocator;
+    const Odd3 = extern struct { a: u8, b: u8, c: u8 };
+    const ping = struct {
+        fn inner() callconv(.c) i32 {
+            return 7;
+        }
+    }.inner;
+
+    const odd3_ty = try aarch64.createStruct(allocator, &.{ .uint8, .uint8, .uint8 }, null);
+    defer odd3_ty.free(allocator);
+    const pad_ty = aarch64.createArray(.uint8, 600);
+
+    var c = try Code.init(allocator, &.{odd3_ty}, odd3_ty);
+    defer c.deinit();
+
+    // Push subsequent spill/scratch slots past the -256 LDUR/STUR range so
+    // `accessBase` must materialize offsets in `addr_tmp` (x12).
+    _ = try c.alloc(pad_ty);
+    _ = try c.call(.imm(@ptrCast(&ping)), &.{}, .int32);
+
+    const bytes = try c.compileAlloc(allocator, c.param(0));
+    defer allocator.free(bytes);
+    const dynm = try jitFn(bytes);
+    defer dynm.deinit();
+
+    const f: *const fn (Odd3) callconv(.c) Odd3 = @ptrCast(dynm.buffer);
+    const in: Odd3 = .{ .a = 0x09, .b = 0xE9, .c = 0x6B };
+    try std.testing.expectEqual(in, f(in));
 }
