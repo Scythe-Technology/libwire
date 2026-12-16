@@ -200,9 +200,14 @@ pub const Code = code_body.Code(@This());
 const callee_saved_regs = [_]Register{ .x19, .x20, .x21, .x22, .x23, .x24 };
 const alloc_gp_regs = [_]Register{ .x10, .x9, .x13, .x14, .x15, .x7, .x6, .x5, .x4, .x3, .x2, .x1, .x0 };
 const alloc_fp_regs = [_]Register{
-    .q0,  .q1,  .q2,  .q3,  .q4,  .q5,  .q6,  .q7,
     .q17, .q18, .q19, .q20, .q21, .q22, .q23,
+    .q7,  .q6,  .q5,  .q4,  .q3,  .q2,  .q1,
+    .q0,
 };
+
+fn regBit(reg: Register) u32 {
+    return @as(u32, 1) << reg.toInt();
+}
 
 fn calleeSavedIndex(reg: Register) ?usize {
     const r = reg.withBitSize(8);
@@ -270,7 +275,10 @@ pub const Lower = struct {
     callee_saved_mask: u8 = 0,
     cross_call_gp_count: u16 = 0,
     has_incoming_stack: bool = false,
+    has_called: bool = false,
     tail_called: bool = false,
+    marshaled_gp: u32 = 0,
+    marshaled_fp: u32 = 0,
 
     fn liveAfter(self: Lower, v: ir.VReg) bool {
         const last = self.info[v.int()].last_use;
@@ -430,6 +438,7 @@ pub const Lower = struct {
         for (alloc_gp_regs) |r| {
             if (a1 != null and r == a1.?) continue;
             if (a2 != null and r == a2.?) continue;
+            if ((self.marshaled_gp & regBit(r)) != 0) continue;
             if (self.occupantGp(r)) |occ| {
                 if (dead_src != null and occ == dead_src.?) return r;
                 if (self.liveHere(occ)) continue;
@@ -444,6 +453,7 @@ pub const Lower = struct {
         const av = if (avoid) |r| r.withBitSize(16) else null;
         for (alloc_fp_regs) |r| {
             if (av != null and r == av.?) continue;
+            if ((self.marshaled_fp & regBit(r)) != 0) continue;
             if (self.occupantFp(r)) |occ| {
                 if (self.liveHere(occ)) continue;
                 self.slots[occ.int()].where = .none;
@@ -781,6 +791,7 @@ pub const Lower = struct {
     }
 
     fn canTailCall(self: Lower, c: ir.Inst.Call, outgoing: u32, sret: bool) bool {
+        if (self.has_called) return false;
         if (self.instruction_idx + 1 != self.inst_count) return false;
         if (c.arguments.len == 0) return false;
         if (outgoing != 0 or self.local_offset != 0 or self.callee_saved_mask != 0 or self.has_incoming_stack)
@@ -817,9 +828,18 @@ pub const Lower = struct {
         const outgoing = outgoingBytes(arg_types[0..c.arguments.len], places[0..c.arguments.len], sret);
 
         if (outgoing > 0) try self.adjustSp(outgoing, true);
+
+        self.marshaled_gp = 0;
+        self.marshaled_fp = 0;
+        defer {
+            self.marshaled_gp = 0;
+            self.marshaled_fp = 0;
+        }
+
         if (sret) {
             try self.evictForDest(.{ .gp = sret_reg }, c.structure_return_dest.?, c.arguments);
             try self.loadRefTo(sret_reg, c.structure_return_dest.?);
+            self.marshaled_gp |= regBit(sret_reg);
         }
         for (c.arguments, 0..) |arg, i|
             try self.marshalArg(arg, places[i], c.arguments[i + 1 ..]);
@@ -830,6 +850,7 @@ pub const Lower = struct {
             return;
         }
 
+        self.has_called = true;
         try self.assembler.blr(callee_reg);
         if (outgoing > 0) try self.adjustSp(outgoing, false);
 
@@ -863,12 +884,14 @@ pub const Lower = struct {
                 if (by_ptr) {
                     try self.evictForDest(.{ .gp = gp_regs[g] }, arg.ref, later);
                     try self.loadArgPointer(gp_regs[g], arg);
+                    self.marshaled_gp |= regBit(gp_regs[g]);
                     return;
                 }
                 const n = memberCount(arg.type);
                 for (0..n) |w| {
                     try self.evictForDest(.{ .gp = gp_regs[g + w] }, arg.ref, later);
                     try self.loadMemberToGp(gp_regs[g + w], arg, w);
+                    self.marshaled_gp |= regBit(gp_regs[g + w]);
                 }
             },
             .fp => |s| {
@@ -876,6 +899,7 @@ pub const Lower = struct {
                 for (0..n) |w| {
                     try self.evictForDest(.{ .fp = fp_regs[s + w] }, arg.ref, later);
                     try self.loadMemberToFp(fp_regs[s + w], arg, w);
+                    self.marshaled_fp |= regBit(fp_regs[s + w]);
                 }
             },
             .stack => |off| {
@@ -1930,4 +1954,84 @@ test "aarch64 code by-pointer aggregate is a copy" {
     try std.testing.expectEqual(@as(u8, 0x5A), f(&src));
     const want: [24]u8 = @splat(0x11);
     try std.testing.expectEqualSlices(u8, &want, &src);
+}
+
+test "aarch64 code lua-shaped three f32 calls preserve all args" {
+    try requireAarch64();
+    const allocator = std.testing.allocator;
+    const Vec3 = extern struct { x: f32, y: f32, z: f32 };
+    const ctx = struct {
+        var out: Vec3 = .{ .x = 0, .y = 0, .z = 0 };
+        fn ext1(_: usize) callconv(.c) f32 {
+            return 1.0;
+        }
+        fn ext2(_: usize) callconv(.c) f32 {
+            return 2.0;
+        }
+        fn ext3(_: usize) callconv(.c) f32 {
+            return 3.0;
+        }
+        fn make(x: f32, y: f32, z: f32) callconv(.c) Vec3 {
+            return .{ .x = x, .y = y, .z = z };
+        }
+        fn push(_: usize, v: Vec3) callconv(.c) void {
+            out = v;
+        }
+    };
+
+    const vec3_ty = try aarch64.createStruct(allocator, &.{ .float32, .float32, .float32 }, null);
+    defer vec3_ty.free(allocator);
+
+    var c = try Code.init(allocator, &.{ .pointer, .pointer }, .void);
+    defer c.deinit();
+
+    const l = c.param(0);
+    const fn_ptr = c.param(1);
+    const a = (try c.call(.imm(@ptrCast(&ctx.ext1)), &.{l}, .float32)).?;
+    const b = (try c.call(.imm(@ptrCast(&ctx.ext2)), &.{l}, .float32)).?;
+    const d = (try c.call(.imm(@ptrCast(&ctx.ext3)), &.{l}, .float32)).?;
+    const res = (try c.call(.value(fn_ptr), &.{ a, b, d }, vec3_ty)).?;
+    _ = try c.call(.imm(@ptrCast(&ctx.push)), &.{ l, res }, .void);
+
+    const bytes = try c.compileAlloc(allocator, null);
+    defer allocator.free(bytes);
+    const dynm = try jitFn(bytes);
+    defer dynm.deinit();
+
+    const f: *const fn (usize, *const fn (f32, f32, f32) callconv(.c) Vec3) callconv(.c) void = @ptrCast(dynm.buffer);
+    ctx.out = .{ .x = 0, .y = 0, .z = 0 };
+    f(0x11, &ctx.make);
+    try std.testing.expectEqual(@as(f32, 1.0), ctx.out.x);
+    try std.testing.expectEqual(@as(f32, 2.0), ctx.out.y);
+    try std.testing.expectEqual(@as(f32, 3.0), ctx.out.z);
+}
+
+test "aarch64 code two sequential calls without locals keep frame" {
+    try requireAarch64();
+    const allocator = std.testing.allocator;
+    const ctx = struct {
+        var seen: f32 = 0;
+        fn make() callconv(.c) f32 {
+            return 3.5;
+        }
+        fn take(v: f32) callconv(.c) void {
+            seen = v;
+        }
+    };
+
+    var c = try Code.init(allocator, &.{}, .void);
+    defer c.deinit();
+
+    const v = (try c.call(.imm(@ptrCast(&ctx.make)), &.{}, .float32)).?;
+    _ = try c.call(.imm(@ptrCast(&ctx.take)), &.{v}, .void);
+
+    const bytes = try c.compileAlloc(allocator, null);
+    defer allocator.free(bytes);
+    const dynm = try jitFn(bytes);
+    defer dynm.deinit();
+
+    const f: *const fn () callconv(.c) void = @ptrCast(dynm.buffer);
+    ctx.seen = 0;
+    f();
+    try std.testing.expectEqual(@as(f32, 3.5), ctx.seen);
 }

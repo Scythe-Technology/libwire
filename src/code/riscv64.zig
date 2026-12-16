@@ -246,9 +246,14 @@ pub const Code = code_body.Code(@This());
 const callee_saved_regs = [_]Register{ .s1, .s2, .s3, .s4, .s5, .s6 };
 const alloc_gp_regs = [_]Register{ .t1, .t0, .t3, .t4, .t5, .a7, .a6, .a5, .a4, .a3, .a2, .a1, .a0 };
 const alloc_fp_regs = [_]Register{
-    .fa0, .fa1, .fa2, .fa3, .fa4, .fa5, .fa6, .fa7,
     .ft1, .ft2, .ft3, .ft4, .ft5, .ft6, .ft7,
+    .fa7, .fa6, .fa5, .fa4, .fa3, .fa2, .fa1,
+    .fa0,
 };
+
+fn regBit(reg: Register) u32 {
+    return @as(u32, 1) << reg.toInt();
+}
 
 fn calleeSavedIndex(reg: Register) ?usize {
     for (callee_saved_regs, 0..) |cs, i| {
@@ -320,7 +325,10 @@ pub const Lower = struct {
     callee_saved_mask: u8 = 0,
     cross_call_gp_count: u16 = 0,
     has_incoming_stack: bool = false,
+    has_called: bool = false,
     tail_called: bool = false,
+    marshaled_gp: u32 = 0,
+    marshaled_fp: u32 = 0,
 
     fn liveAfter(self: Lower, v: ir.VReg) bool {
         const last = self.info[v.int()].last_use;
@@ -469,6 +477,7 @@ pub const Lower = struct {
         for (alloc_gp_regs) |r| {
             if (avoid1 != null and r == avoid1.?) continue;
             if (avoid2 != null and r == avoid2.?) continue;
+            if ((self.marshaled_gp & regBit(r)) != 0) continue;
             if (self.occupantGp(r)) |occ| {
                 if (dead_src != null and occ == dead_src.?) return r;
                 if (self.liveHere(occ)) continue;
@@ -482,6 +491,7 @@ pub const Lower = struct {
     fn findFreeFp(self: *Lower, avoid: ?Register) ?Register {
         for (alloc_fp_regs) |r| {
             if (avoid != null and r == avoid.?) continue;
+            if ((self.marshaled_fp & regBit(r)) != 0) continue;
             if (self.occupantFp(r)) |occ| {
                 if (self.liveHere(occ)) continue;
                 self.slots[occ.int()].where = .none;
@@ -847,6 +857,7 @@ pub const Lower = struct {
     }
 
     fn canTailCall(self: Lower, c: ir.Inst.Call, outgoing: u32, sret: bool) bool {
+        if (self.has_called) return false;
         if (self.instruction_idx + 1 != self.inst_count) return false;
         if (c.arguments.len == 0) return false;
         if (outgoing != 0 or self.local_offset != -16 or self.callee_saved_mask != 0 or self.has_incoming_stack)
@@ -883,9 +894,18 @@ pub const Lower = struct {
         const outgoing = outgoingBytes(arg_types[0..c.arguments.len], places[0..c.arguments.len], sret);
 
         if (outgoing > 0) try self.adjustSp(outgoing, true);
+
+        self.marshaled_gp = 0;
+        self.marshaled_fp = 0;
+        defer {
+            self.marshaled_gp = 0;
+            self.marshaled_fp = 0;
+        }
+
         if (sret) {
             try self.evictForDest(.{ .gp = .a0 }, c.structure_return_dest.?, c.arguments);
             try self.loadRefTo(.a0, c.structure_return_dest.?);
+            self.marshaled_gp |= regBit(.a0);
         }
         for (c.arguments, 0..) |arg, i|
             try self.marshalArg(arg, places[i], c.arguments[i + 1 ..]);
@@ -896,6 +916,7 @@ pub const Lower = struct {
             return;
         }
 
+        self.has_called = true;
         try self.assembler.jalr(.ra, callee_reg, 0);
         if (outgoing > 0) try self.adjustSp(outgoing, false);
 
@@ -929,36 +950,43 @@ pub const Lower = struct {
                 if (by_ptr) {
                     try self.evictForDest(.{ .gp = gp_regs[g.base] }, arg.ref, later);
                     try self.loadArgPointer(gp_regs[g.base], arg);
+                    self.marshaled_gp |= regBit(gp_regs[g.base]);
                     return;
                 }
                 for (0..g.n) |w| {
                     try self.evictForDest(.{ .gp = gp_regs[g.base + w] }, arg.ref, later);
                     try self.loadMemberToGp(gp_regs[g.base + w], arg, w);
+                    self.marshaled_gp |= regBit(gp_regs[g.base + w]);
                 }
             },
             .fp => |f| {
                 for (0..f.n) |w| {
                     try self.evictForDest(.{ .fp = fp_regs[f.base + w] }, arg.ref, later);
                     try self.loadMemberToFp(fp_regs[f.base + w], arg, w);
+                    self.marshaled_fp |= regBit(fp_regs[f.base + w]);
                 }
             },
             .fp_in_gp => |f| {
                 for (0..f.n) |w| {
                     try self.evictForDest(.{ .gp = gp_regs[f.base + w] }, arg.ref, later);
                     try self.loadFpBitsToGp(gp_regs[f.base + w], arg, w);
+                    self.marshaled_gp |= regBit(gp_regs[f.base + w]);
                 }
             },
             .mixed => |m| {
                 const info = fpccMixed(arg.type).?;
                 try self.evictForDest(.{ .fp = fp_regs[m.fp] }, arg.ref, later);
                 try self.loadMemberToFp(fp_regs[m.fp], arg, info.float_index);
+                self.marshaled_fp |= regBit(fp_regs[m.fp]);
                 try self.evictForDest(.{ .gp = gp_regs[m.gp] }, arg.ref, later);
                 try self.loadIntField(gp_regs[m.gp], arg, info.int_index);
+                self.marshaled_gp |= regBit(gp_regs[m.gp]);
             },
             .split => |s| {
                 for (0..s.gp_n) |w| {
                     try self.evictForDest(.{ .gp = gp_regs[s.gp_base + w] }, arg.ref, later);
                     try self.loadMemberToGp(gp_regs[s.gp_base + w], arg, w);
+                    self.marshaled_gp |= regBit(gp_regs[s.gp_base + w]);
                 }
                 for (0..s.stack_words) |w| {
                     try self.loadMemberToGp(tmp, arg, s.gp_n + w);
@@ -1578,7 +1606,7 @@ pub const Lower = struct {
     fn shiftTemp(src: Register, base: Register) Register {
         if (tmp != src and tmp != base) return tmp;
         if (tmp_ptr != src and tmp_ptr != base) return tmp_ptr;
-        if (callee_reg != src and callee_reg != base) return callee_reg;
+        if (Register.t3 != src and Register.t3 != base) return .t3;
         return addr_tmp;
     }
 
@@ -1587,6 +1615,7 @@ pub const Lower = struct {
             1, 2, 4, 8 => try self.storeSized(base, disp, src, nbytes),
             else => {
                 const shift_tmp = shiftTemp(src, base);
+                if (shift_tmp != addr_tmp) try self.takeGp(shift_tmp);
                 var left = nbytes;
                 var off: i32 = 0;
                 var bit: u6 = 0;
@@ -2090,4 +2119,86 @@ test "riscv64 code 3-byte load store keeps the pointer" {
     try std.testing.expectEqualSlices(u8, src[0..3], dst[0..3]);
     try std.testing.expectEqual(@as(u8, 0xAA), dst[3]);
     try std.testing.expectEqual(@as(u8, 0xAA), src[3]);
+}
+
+test "riscv64 code lua-shaped three f32 calls preserve all args" {
+    try requireRiscv();
+    const allocator = std.testing.allocator;
+    const Vec3 = extern struct { x: f32, y: f32, z: f32 };
+    const ctx = struct {
+        var out: Vec3 = .{ .x = 0, .y = 0, .z = 0 };
+        fn ext1(_: usize) callconv(.c) f32 {
+            return 1.0;
+        }
+        fn ext2(_: usize) callconv(.c) f32 {
+            return 2.0;
+        }
+        fn ext3(_: usize) callconv(.c) f32 {
+            return 3.0;
+        }
+        fn make(x: f32, y: f32, z: f32) callconv(.c) Vec3 {
+            return .{ .x = x, .y = y, .z = z };
+        }
+        fn push(_: usize, v: Vec3) callconv(.c) void {
+            out = v;
+        }
+    };
+
+    const vec3_ty = try rv.createStruct(allocator, &.{ .float32, .float32, .float32 }, null);
+    defer vec3_ty.free(allocator);
+
+    var c = try Code.init(allocator, &.{ .pointer, .pointer }, .void);
+    defer c.deinit();
+
+    const l = c.param(0);
+    const fn_ptr = c.param(1);
+    const a = (try c.call(.imm(@ptrCast(&ctx.ext1)), &.{l}, .float32)).?;
+    const b = (try c.call(.imm(@ptrCast(&ctx.ext2)), &.{l}, .float32)).?;
+    const d = (try c.call(.imm(@ptrCast(&ctx.ext3)), &.{l}, .float32)).?;
+    const res = (try c.call(.value(fn_ptr), &.{ a, b, d }, vec3_ty)).?;
+    _ = try c.call(.imm(@ptrCast(&ctx.push)), &.{ l, res }, .void);
+
+    const bytes = try c.compileAlloc(allocator, null);
+    defer allocator.free(bytes);
+    const dynm = try mem.Block.initWithBytes(bytes);
+    defer dynm.deinit();
+    try dynm.executable();
+
+    const f: *const fn (usize, *const fn (f32, f32, f32) callconv(.c) Vec3) callconv(.c) void = @ptrCast(dynm.buffer);
+    ctx.out = .{ .x = 0, .y = 0, .z = 0 };
+    f(0x11, &ctx.make);
+    try std.testing.expectEqual(@as(f32, 1.0), ctx.out.x);
+    try std.testing.expectEqual(@as(f32, 2.0), ctx.out.y);
+    try std.testing.expectEqual(@as(f32, 3.0), ctx.out.z);
+}
+
+test "riscv64 code two sequential calls without locals keep frame" {
+    try requireRiscv();
+    const allocator = std.testing.allocator;
+    const ctx = struct {
+        var seen: f32 = 0;
+        fn make() callconv(.c) f32 {
+            return 3.5;
+        }
+        fn take(v: f32) callconv(.c) void {
+            seen = v;
+        }
+    };
+
+    var c = try Code.init(allocator, &.{}, .void);
+    defer c.deinit();
+
+    const v = (try c.call(.imm(@ptrCast(&ctx.make)), &.{}, .float32)).?;
+    _ = try c.call(.imm(@ptrCast(&ctx.take)), &.{v}, .void);
+
+    const bytes = try c.compileAlloc(allocator, null);
+    defer allocator.free(bytes);
+    const dynm = try mem.Block.initWithBytes(bytes);
+    defer dynm.deinit();
+    try dynm.executable();
+
+    const f: *const fn () callconv(.c) void = @ptrCast(dynm.buffer);
+    ctx.seen = 0;
+    f();
+    try std.testing.expectEqual(@as(f32, 3.5), ctx.seen);
 }

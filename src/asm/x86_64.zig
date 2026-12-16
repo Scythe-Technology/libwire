@@ -338,6 +338,9 @@ pub const AssemblyBuilder = struct {
         movd_gp_to_xmm: struct { Register, Register },
         xorps: struct { Register, Register },
         mov: struct { MovKind, Register, Register, ?i32 },
+        /// Explicit-width GP mov (1, 2, 4, or 8 bytes) supporting r8-r15 at
+        /// 16/32-bit widths without REX.W.
+        mov_sized: struct { MovKind, Register, Register, ?i32, u8 },
         movss: struct { MovKind, Register, Register, ?i32 },
         movsd: struct { MovKind, Register, Register, ?i32 },
         movaps: struct { MovKind, Register, Register, ?i32 },
@@ -502,6 +505,28 @@ pub const AssemblyBuilder = struct {
                     .access => {},
                     .direct => unreachable,
                 }
+            } else try writer.writeByte(ModRM(.direct, base.toInt(), reg.toInt()));
+        }
+
+        inline fn emitMovSized(writer: *std.Io.Writer, kind: MovKind, r1: Register, r2: Register, disp: ?i32, size: u8) !void {
+            std.debug.assert(size == 1 or size == 2 or size == 4 or size == 8);
+            const base = if (kind == .load) r1 else r2;
+            const reg = if (kind == .load) r2 else r1;
+            if (size == 2)
+                try writer.writeByte(0x66);
+            var rex: u8 = 0x40;
+            if (size == 8) rex |= 0x08;
+            if (base.isExtendedBase()) rex |= 0x04;
+            if (reg.isExtendedBase()) rex |= 0x01;
+            // Emit REX when needed (always for 1-byte so sil/dil/spl/bpl don't alias ah..bh).
+            if (rex != 0x40 or size == 1)
+                try writer.writeByte(rex);
+            switch (kind) {
+                .load => try writer.writeByte(if (size == 1) @as(u8, 0x8A) else 0x8B),
+                .store => try writer.writeByte(if (size == 1) @as(u8, 0x88) else 0x89),
+            }
+            if (disp) |d| {
+                try emitMemOperand(writer, base.toInt(), reg, d);
             } else try writer.writeByte(ModRM(.direct, base.toInt(), reg.toInt()));
         }
 
@@ -793,6 +818,7 @@ pub const AssemblyBuilder = struct {
                 .movd_gp_to_xmm => |insn| emitMovdGpToXmm(writer, insn[0], insn[1]),
                 .xorps => |insn| emitXorps(writer, insn[0], insn[1]),
                 .mov => |insn| emitMov(writer, insn[0], insn[1], insn[2], insn[3]),
+                .mov_sized => |insn| emitMovSized(writer, insn[0], insn[1], insn[2], insn[3], insn[4]),
                 .movss => |insn| emitMovss(writer, insn[0], insn[1], insn[2], insn[3]),
                 .movsd => |insn| emitMovsd(writer, insn[0], insn[1], insn[2], insn[3]),
                 .movaps => |insn| emitMovaps(writer, insn[0], insn[1], insn[2], insn[3]),
@@ -825,6 +851,20 @@ pub const AssemblyBuilder = struct {
                         std.debug.print("{s}: {s}, {s} size={d}\n", .{
                             @tagName(self), @tagName(insn[0]), @tagName(insn[1]), insn[3],
                         });
+                },
+                .mov_sized => |insn| switch (insn[0]) {
+                    .store => {
+                        if (insn[3]) |d|
+                            std.debug.print("mov{d}: [{s} + {d}], {s}\n", .{ insn[4] * 8, @tagName(insn[1]), d, @tagName(insn[2]) })
+                        else
+                            std.debug.print("mov{d}: {s}, {s}\n", .{ insn[4] * 8, @tagName(insn[1]), @tagName(insn[2]) });
+                    },
+                    .load => {
+                        if (insn[3]) |d|
+                            std.debug.print("mov{d}: {s}, [{s} + {d}]\n", .{ insn[4] * 8, @tagName(insn[1]), @tagName(insn[2]), d })
+                        else
+                            std.debug.print("mov{d}: {s}, {s}\n", .{ insn[4] * 8, @tagName(insn[1]), @tagName(insn[2]) });
+                    },
                 },
                 .mov, .movss, .movsd, .movapd, .movaps, .movupd, .movups, .movdqu => |insn| switch (insn[0]) {
                     .store => {
@@ -900,6 +940,10 @@ pub const AssemblyBuilder = struct {
 
     pub fn mov(self: *AssemblyBuilder, kind: Instruction.MovKind, base: Register, reg: Register, disp: ?i32) !void {
         try self.appendInsn(.{ .mov = .{ kind, base, reg, disp } });
+    }
+
+    pub fn movSized(self: *AssemblyBuilder, kind: Instruction.MovKind, base: Register, reg: Register, disp: ?i32, size: u8) !void {
+        try self.appendInsn(.{ .mov_sized = .{ kind, base, reg, disp, size } });
     }
 
     pub fn movss(self: *AssemblyBuilder, kind: Instruction.MovKind, base: Register, reg: Register, disp: ?i32) !void {
@@ -1320,6 +1364,10 @@ test "AssemblyBuilder jmp xor mov_imm32 movq xorps" {
     try code.movdGpToXmm(.xmm0, .rax);
     try code.xorps(.xmm0, .xmm0);
     try code.movups(.load, .xmm15, .rbp, -32);
+    try code.movSized(.load, .r8, .rax, 0, 4);
+    try code.movSized(.store, .rax, .r8, 0, 4);
+    try code.movSized(.store, .rax, .r8, 0, 2);
+    try code.movSized(.store, .rax, .r8, 0, 1);
     try expectBytes(&code, &.{
         0x41, 0xFF, 0xE3, // jmp r11
         0x31, 0xC0, // xor eax, eax
@@ -1331,6 +1379,10 @@ test "AssemblyBuilder jmp xor mov_imm32 movq xorps" {
         0x66, 0x0F, 0x6E, 0xC0, // movd xmm0, eax
         0x0F, 0x57, 0xC0, // xorps xmm0, xmm0
         0x44, 0x0F, 0x10, 0x7D, 0xE0, // movups xmm15, [rbp-32]
+        0x44, 0x8B, 0x00, // mov r8d, [rax]
+        0x44, 0x89, 0x00, // mov [rax], r8d
+        0x66, 0x44, 0x89, 0x00, // mov [rax], r8w
+        0x44, 0x88, 0x00, // mov [rax], r8b
     });
 }
 
