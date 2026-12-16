@@ -253,6 +253,7 @@ pub const AssemblyBuilder = struct {
     const RegOpcode = enum(u8) {
         add = 0x00,
         call = 0x02,
+        jmp = 0x04,
         sub = 0x05,
     };
 
@@ -328,7 +329,14 @@ pub const AssemblyBuilder = struct {
         /// keeps a fixed encoding when Code patches the frame size.
         imm32: struct { RegOpcode, Register, u32 },
         call: Register,
+        jmp: Register,
         ret: void,
+        xor_reg: struct { Register, Register },
+        mov_imm32: struct { Register, u32 },
+        movq_gp_to_xmm: struct { Register, Register },
+        movq_xmm_to_gp: struct { Register, Register },
+        movd_gp_to_xmm: struct { Register, Register },
+        xorps: struct { Register, Register },
         mov: struct { MovKind, Register, Register, ?i32 },
         movss: struct { MovKind, Register, Register, ?i32 },
         movsd: struct { MovKind, Register, Register, ?i32 },
@@ -372,7 +380,7 @@ pub const AssemblyBuilder = struct {
             if (reg.toOperandSize() == 2)
                 try writer.writeByte(0x66); // 16-bit operand size
             try writer.writeByte(RexRegisterSingle(reg));
-            if (value > std.math.maxInt(u8)) {
+            if (value > std.math.maxInt(i8)) {
                 try writer.writeByte(0x81); // imm r/m64, imm32
                 try writer.writeByte(ModRM(.direct, @backingInt(op), reg.toInt()));
                 try writer.writeAll(&@as([4]u8, @bitCast(value)));
@@ -399,6 +407,67 @@ pub const AssemblyBuilder = struct {
                 try writer.writeByte(RexRegister(.ax, reg));
             try writer.writeByte(0xFF); // call r/m64
             try writer.writeByte(ModRM(.direct, @backingInt(RegOpcode.call), reg.toInt()));
+        }
+
+        inline fn emitJmp(writer: *std.Io.Writer, reg: Register) !void {
+            if (reg.isExtendedBase())
+                try writer.writeByte(RexRegister(.ax, reg));
+            try writer.writeByte(0xFF); // jmp r/m64
+            try writer.writeByte(ModRM(.direct, @backingInt(RegOpcode.jmp), reg.toInt()));
+        }
+
+        inline fn emitXor32(writer: *std.Io.Writer, dst: Register, src: Register) !void {
+            var rex: u8 = 0x40;
+            if (src.isExtendedBase()) rex |= 0x04;
+            if (dst.isExtendedBase()) rex |= 0x01;
+            if (rex != 0x40) try writer.writeByte(rex);
+            try writer.writeByte(0x31); // xor r/m32, r32 (zero-extends to 64-bit)
+            try writer.writeByte(ModRM(.direct, src.toInt(), dst.toInt()));
+        }
+
+        inline fn emitMovImm32(writer: *std.Io.Writer, reg: Register, value: u32) !void {
+            if (reg.isExtendedBase()) try writer.writeByte(0x41);
+            try writer.writeByte(0xB8 | reg.toInt());
+            try writer.writeAll(&@as([4]u8, @bitCast(value)));
+        }
+
+        inline fn emitMovqGpToXmm(writer: *std.Io.Writer, xmm: Register, gp: Register) !void {
+            try writer.writeByte(0x66);
+            var rex: u8 = 0x48;
+            if (xmm.isExtendedBase()) rex |= 0x04;
+            if (gp.isExtendedBase()) rex |= 0x01;
+            try writer.writeByte(rex);
+            try writer.writeAll(&.{ 0x0F, 0x6E });
+            try writer.writeByte(ModRM(.direct, xmm.toInt(), gp.toInt()));
+        }
+
+        inline fn emitMovqXmmToGp(writer: *std.Io.Writer, gp: Register, xmm: Register) !void {
+            try writer.writeByte(0x66);
+            var rex: u8 = 0x48;
+            if (xmm.isExtendedBase()) rex |= 0x04;
+            if (gp.isExtendedBase()) rex |= 0x01;
+            try writer.writeByte(rex);
+            try writer.writeAll(&.{ 0x0F, 0x7E });
+            try writer.writeByte(ModRM(.direct, xmm.toInt(), gp.toInt()));
+        }
+
+        inline fn emitMovdGpToXmm(writer: *std.Io.Writer, xmm: Register, gp: Register) !void {
+            try writer.writeByte(0x66);
+            var rex: u8 = 0x40;
+            if (xmm.isExtendedBase()) rex |= 0x04;
+            if (gp.isExtendedBase()) rex |= 0x01;
+            if (rex != 0x40) try writer.writeByte(rex);
+            try writer.writeAll(&.{ 0x0F, 0x6E });
+            try writer.writeByte(ModRM(.direct, xmm.toInt(), gp.toInt()));
+        }
+
+        inline fn emitXorps(writer: *std.Io.Writer, dst: Register, src: Register) !void {
+            var rex: u8 = 0x40;
+            if (dst.isExtendedBase()) rex |= 0x04;
+            if (src.isExtendedBase()) rex |= 0x01;
+            if (rex != 0x40) try writer.writeByte(rex);
+            try writer.writeAll(&.{ 0x0F, 0x57 });
+            try writer.writeByte(ModRM(.direct, dst.toInt(), src.toInt()));
         }
 
         inline fn emitRet(writer: *std.Io.Writer) !void {
@@ -501,10 +570,10 @@ pub const AssemblyBuilder = struct {
         inline fn emitMovaps(writer: *std.Io.Writer, kind: MovKind, r1: Register, r2: Register, disp: ?i32) !void {
             const base = if (kind == .load) r1 else r2;
             const reg = if (kind == .load) r2 else r1;
-            try writer.writeByte(0x0F); // Prefix for SSE2
             const rex = RexRegister(base, reg);
             if (rex != 0x40)
                 try writer.writeByte(rex);
+            try writer.writeByte(0x0F); // Prefix for SSE2
             switch (kind) {
                 .load => try writer.writeByte(0x28), // mov xmm, r/m128
                 .store => try writer.writeByte(0x29), // mov r/m128, xmm
@@ -532,10 +601,10 @@ pub const AssemblyBuilder = struct {
             const base = if (kind == .load) r1 else r2;
             const reg = if (kind == .load) r2 else r1;
             try writer.writeByte(0x66); // double-precision
-            try writer.writeByte(0x0F); // Prefix for SSE2
             const rex = RexRegister(base, reg);
             if (rex != 0x40)
                 try writer.writeByte(rex);
+            try writer.writeByte(0x0F); // Prefix for SSE2
             switch (kind) {
                 .load => try writer.writeByte(0x28), // mov xmm, r/m128
                 .store => try writer.writeByte(0x29), // mov r/m128, xmm
@@ -562,10 +631,10 @@ pub const AssemblyBuilder = struct {
         inline fn emitMovups(writer: *std.Io.Writer, kind: MovKind, r1: Register, r2: Register, disp: ?i32) !void {
             const base = if (kind == .load) r1 else r2;
             const reg = if (kind == .load) r2 else r1;
-            try writer.writeByte(0x0F); // Prefix for SSE2
             const rex = RexRegister(base, reg);
             if (rex != 0x40)
                 try writer.writeByte(rex);
+            try writer.writeByte(0x0F); // Prefix for SSE2
             switch (kind) {
                 .load => try writer.writeByte(0x10), // mov xmm, r/m128
                 .store => try writer.writeByte(0x11), // mov r/m128, xmm
@@ -593,10 +662,10 @@ pub const AssemblyBuilder = struct {
             const base = if (kind == .load) r1 else r2;
             const reg = if (kind == .load) r2 else r1;
             try writer.writeByte(0x66); // double-precision
-            try writer.writeByte(0x0F); // Prefix for SSE2
             const rex = RexRegister(base, reg);
             if (rex != 0x40)
                 try writer.writeByte(rex);
+            try writer.writeByte(0x0F); // Prefix for SSE2
             switch (kind) {
                 .load => try writer.writeByte(0x10), // mov xmm, r/m128
                 .store => try writer.writeByte(0x11), // mov r/m128, xmm
@@ -715,7 +784,14 @@ pub const AssemblyBuilder = struct {
                 .imm => |insn| emitImm(writer, insn[0], insn[1], insn[2]),
                 .imm32 => |insn| emitImm32(writer, insn[0], insn[1], insn[2]),
                 .call => |insn| emitCall(writer, insn),
+                .jmp => |insn| emitJmp(writer, insn),
                 .ret => emitRet(writer),
+                .xor_reg => |insn| emitXor32(writer, insn[0], insn[1]),
+                .mov_imm32 => |insn| emitMovImm32(writer, insn[0], insn[1]),
+                .movq_gp_to_xmm => |insn| emitMovqGpToXmm(writer, insn[0], insn[1]),
+                .movq_xmm_to_gp => |insn| emitMovqXmmToGp(writer, insn[0], insn[1]),
+                .movd_gp_to_xmm => |insn| emitMovdGpToXmm(writer, insn[0], insn[1]),
+                .xorps => |insn| emitXorps(writer, insn[0], insn[1]),
                 .mov => |insn| emitMov(writer, insn[0], insn[1], insn[2], insn[3]),
                 .movss => |insn| emitMovss(writer, insn[0], insn[1], insn[2], insn[3]),
                 .movsd => |insn| emitMovsd(writer, insn[0], insn[1], insn[2], insn[3]),
@@ -733,9 +809,11 @@ pub const AssemblyBuilder = struct {
 
         pub fn print(self: Instruction) void {
             return switch (self) {
-                .push, .pop, .call => |insn| std.debug.print("{s}: {s}\n", .{ @tagName(self), @tagName(insn) }),
+                .push, .pop, .call, .jmp => |insn| std.debug.print("{s}: {s}\n", .{ @tagName(self), @tagName(insn) }),
                 .imm, .imm32 => |insn| std.debug.print("{s}: {s}, {s} {d}\n", .{ @tagName(self), @tagName(insn[0]), @tagName(insn[1]), insn[2] }),
                 .ret => std.debug.print("ret\n", .{}),
+                .xor_reg, .movq_gp_to_xmm, .movq_xmm_to_gp, .movd_gp_to_xmm, .xorps => |insn| std.debug.print("{s}: {s}, {s}\n", .{ @tagName(self), @tagName(insn[0]), @tagName(insn[1]) }),
+                .mov_imm32 => |insn| std.debug.print("mov_imm32: {s}, 0x{x}\n", .{ @tagName(insn[0]), insn[1] }),
                 .mov_imm => |insn| std.debug.print("mov_imm: {s}, 0x{x}\n", .{ @tagName(insn[0]), insn[1] }),
                 .lea => |insn| std.debug.print("lea: {s}, [{s} + {d}]\n", .{ @tagName(insn[0]), @tagName(insn[1]), insn[2] }),
                 .movzx, .movsx => |insn| {
@@ -786,6 +864,34 @@ pub const AssemblyBuilder = struct {
 
     pub fn call(self: *AssemblyBuilder, reg: Register) !void {
         try self.appendInsn(.{ .call = reg });
+    }
+
+    pub fn jmp(self: *AssemblyBuilder, reg: Register) !void {
+        try self.appendInsn(.{ .jmp = reg });
+    }
+
+    pub fn xorReg(self: *AssemblyBuilder, dst: Register, src: Register) !void {
+        try self.appendInsn(.{ .xor_reg = .{ dst, src } });
+    }
+
+    pub fn movImm32(self: *AssemblyBuilder, reg: Register, value: u32) !void {
+        try self.appendInsn(.{ .mov_imm32 = .{ reg, value } });
+    }
+
+    pub fn movqGpToXmm(self: *AssemblyBuilder, xmm: Register, gp: Register) !void {
+        try self.appendInsn(.{ .movq_gp_to_xmm = .{ xmm, gp } });
+    }
+
+    pub fn movqXmmToGp(self: *AssemblyBuilder, gp: Register, xmm: Register) !void {
+        try self.appendInsn(.{ .movq_xmm_to_gp = .{ gp, xmm } });
+    }
+
+    pub fn movdGpToXmm(self: *AssemblyBuilder, xmm: Register, gp: Register) !void {
+        try self.appendInsn(.{ .movd_gp_to_xmm = .{ xmm, gp } });
+    }
+
+    pub fn xorps(self: *AssemblyBuilder, dst: Register, src: Register) !void {
+        try self.appendInsn(.{ .xorps = .{ dst, src } });
     }
 
     pub fn ret(self: *AssemblyBuilder) !void {
@@ -1186,16 +1292,45 @@ test "AssemblyBuilder imm vs imm32" {
     var code = try AssemblyBuilder.initCapacity(std.testing.allocator, 8);
     defer code.deinit();
     try code.imm(.sub, .rsp, 8); // fits in imm8
+    try code.imm(.sub, .rsp, 128); // exceeds signed i8, must use imm32
     try code.imm(.sub, .rsp, 256); // needs imm32
     try code.imm(.add, .rsp, 32);
     try code.imm32(.sub, .rsp, 8); // still 32-bit form, so Code can patch the immediate
     try code.imm(.sub, .r11, 1);
     try expectBytes(&code, &.{
         0x48, 0x83, 0xEC, 0x08, // sub rsp, 8
+        0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00, // sub rsp, 128
         0x48, 0x81, 0xEC, 0x00, 0x01, 0x00, 0x00, // sub rsp, 256
         0x48, 0x83, 0xC4, 0x20, // add rsp, 32
         0x48, 0x81, 0xEC, 0x08, 0x00, 0x00, 0x00, // sub rsp, 8 (imm32)
         0x49, 0x83, 0xEB, 0x01, // sub r11, 1
+    });
+}
+
+test "AssemblyBuilder jmp xor mov_imm32 movq xorps" {
+    var code = try AssemblyBuilder.initCapacity(std.testing.allocator, 12);
+    defer code.deinit();
+    try code.jmp(.r11);
+    try code.xorReg(.rax, .rax);
+    try code.xorReg(.r8, .r8);
+    try code.movImm32(.rax, 42);
+    try code.movImm32(.r11, 0x12345678);
+    try code.movqGpToXmm(.xmm0, .rax);
+    try code.movqXmmToGp(.rax, .xmm0);
+    try code.movdGpToXmm(.xmm0, .rax);
+    try code.xorps(.xmm0, .xmm0);
+    try code.movups(.load, .xmm15, .rbp, -32);
+    try expectBytes(&code, &.{
+        0x41, 0xFF, 0xE3, // jmp r11
+        0x31, 0xC0, // xor eax, eax
+        0x45, 0x31, 0xC0, // xor r8d, r8d
+        0xB8, 0x2A, 0x00, 0x00, 0x00, // mov eax, 42
+        0x41, 0xBB, 0x78, 0x56, 0x34, 0x12, // mov r11d, 0x12345678
+        0x66, 0x48, 0x0F, 0x6E, 0xC0, // movq xmm0, rax
+        0x66, 0x48, 0x0F, 0x7E, 0xC0, // movq rax, xmm0
+        0x66, 0x0F, 0x6E, 0xC0, // movd xmm0, eax
+        0x0F, 0x57, 0xC0, // xorps xmm0, xmm0
+        0x44, 0x0F, 0x10, 0x7D, 0xE0, // movups xmm15, [rbp-32]
     });
 }
 

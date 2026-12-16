@@ -185,11 +185,62 @@ pub fn isObject(ty: common.Type) bool {
     return ty.size > 8 or ty.class == .mem;
 }
 
+const callee_saved_regs = [_]Register{ .rbx, .r12, .r13, .r14, .r15 };
+
+const alloc_gp_regs = switch (CallingConvention) {
+    .Windows => [_]Register{ .rax, .r10, .r9, .r8, .rdx, .rcx },
+    else => [_]Register{ .rax, .r10, .rcx, .r8, .r9, .rdx, .rsi, .rdi },
+};
+
+const alloc_sse_regs = switch (CallingConvention) {
+    .Windows => [_]Register{ .xmm0, .xmm1, .xmm2, .xmm3, .xmm4, .xmm5 },
+    else => [_]Register{
+        .xmm0, .xmm1, .xmm2,  .xmm3,  .xmm4,  .xmm5,  .xmm6,  .xmm7,
+        .xmm8, .xmm9, .xmm10, .xmm11, .xmm12, .xmm13, .xmm14, .xmm15,
+    },
+};
+
+fn calleeSavedIndex(reg: Register) ?usize {
+    const r = reg.withBitSize(8);
+    for (callee_saved_regs, 0..) |cs, i| {
+        if (cs == r) return i;
+    }
+    return null;
+}
+
+fn isCalleeSaved(reg: Register) bool {
+    return calleeSavedIndex(reg) != null;
+}
+
+fn sameReturnAbi(a: common.Type, b: common.Type) bool {
+    if (a.size != b.size or a.class != b.class) return false;
+    if (a.size <= 2 and a.class == .int and a.signed != b.signed) return false;
+    return a.eightbytes.low == b.eightbytes.low and a.eightbytes.high == b.eightbytes.high;
+}
+
+fn extendImmBits(bits: u64, ty: common.Type) u64 {
+    if (ty.class != .int) return bits;
+    return switch (ty.size) {
+        1 => if (ty.signed)
+            @bitCast(@as(i64, @as(i8, @bitCast(@as(u8, @truncate(bits))))))
+        else
+            bits & 0xFF,
+        2 => if (ty.signed)
+            @bitCast(@as(i64, @as(i16, @bitCast(@as(u16, @truncate(bits))))))
+        else
+            bits & 0xFFFF,
+        else => bits,
+    };
+}
+
 const Where = union(enum) {
     none,
     gp: Register,
     sse: Register,
     stack: i32,
+    /// Constant `rbp + disp`. Materialized into a register only when needed,
+    /// or folded directly into `[rbp + disp + off]` memory operands.
+    frame_addr: i32,
 };
 
 pub const Slot = struct {
@@ -197,27 +248,127 @@ pub const Slot = struct {
     home: ?i32 = null,
     type: common.Type,
     is_object: bool = false,
+    pref_gp: ?Register = null,
+    pref_sse: ?Register = null,
 };
 
 pub const Lower = struct {
     assembler: *AssemblyBuilder,
     slots: []Slot,
-    last: []const u32,
+    info: []const ir.VRegInfo,
+    inst_count: u32 = 0,
+    return_type: common.Type = .void,
+    ret_value: ?Value = null,
+    sret_vreg: ?ir.VReg = null,
     instruction_idx: u32 = 0,
     local_offset: i32 = 0,
     scratch: ?i32 = null,
+    callee_saved_mask: u8 = 0,
+    cross_call_gp_count: u16 = 0,
+    has_incoming_stack: bool = false,
+    tail_called: bool = false,
 
     fn liveAfter(self: Lower, v: ir.VReg) bool {
-        return self.last[v.int()] > self.instruction_idx and self.last[v.int()] != ir.no_use;
+        const last = self.info[v.int()].last_use;
+        return last > self.instruction_idx and last != ir.no_use;
     }
 
     /// Still needed at this inst (as a source) or later.
     fn liveHere(self: Lower, v: ir.VReg) bool {
-        return self.last[v.int()] >= self.instruction_idx and self.last[v.int()] != ir.no_use;
+        const last = self.info[v.int()].last_use;
+        return last >= self.instruction_idx and last != ir.no_use;
     }
 
     fn used(self: Lower, v: ir.VReg) bool {
-        return self.last[v.int()] != ir.no_use;
+        return self.info[v.int()].last_use != ir.no_use;
+    }
+
+    fn wantsCalleeSaved(self: Lower, v: ir.VReg) bool {
+        const vi = self.info[v.int()];
+        const s = self.slots[v.int()];
+        if (!(vi.crosses_call and !vi.addr_taken and !s.is_object and s.type.class != .sse))
+            return false;
+        // A single live-across-call value (e.g. ret_ptr) enables the minimal
+        // push-rbx fast path; otherwise only values reused >= 2 times beat a
+        // 2-instruction stack spill/reload.
+        return vi.use_count >= 2 or self.cross_call_gp_count == 1;
+    }
+
+    pub fn analyzePreferences(self: *Lower, insts: []const ir.Inst) void {
+        var cross_gp: u16 = 0;
+        for (self.info, self.slots) |vi, s| {
+            if (vi.crosses_call and !vi.addr_taken and !s.is_object and s.type.class != .sse)
+                cross_gp += 1;
+        }
+        self.cross_call_gp_count = cross_gp;
+        for (insts) |inst| {
+            switch (inst) {
+                .call => |c| {
+                    switch (c.callee) {
+                        .virtual => |v| {
+                            if (!self.info[v.int()].crosses_call and self.slots[v.int()].pref_gp == null)
+                                self.slots[v.int()].pref_gp = .r11;
+                        },
+                        else => {},
+                    }
+                    var arg_types: [32]common.Type = undefined;
+                    for (c.arguments, 0..) |arg, i| arg_types[i] = arg.type;
+                    const sret = c.structure_return_dest != null and isStructureReturn(c.return_type);
+                    const places = classify(arg_types[0..c.arguments.len], sret);
+                    if (sret) switch (c.structure_return_dest.?) {
+                        .virtual => |v| {
+                            if (!self.info[v.int()].crosses_call and self.slots[v.int()].pref_gp == null)
+                                self.slots[v.int()].pref_gp = gp_regs[0];
+                        },
+                        else => {},
+                    };
+                    for (c.arguments, 0..) |arg, i| {
+                        const v = switch (arg.ref) {
+                            .virtual => |vr| vr,
+                            else => continue,
+                        };
+                        if (self.info[v.int()].crosses_call or self.slots[v.int()].is_object) continue;
+                        switch (places[i]) {
+                            .gp => |g| {
+                                if (self.slots[v.int()].pref_gp == null)
+                                    self.slots[v.int()].pref_gp = gp_regs[g];
+                            },
+                            .sse => |s| {
+                                if (self.slots[v.int()].pref_sse == null)
+                                    self.slots[v.int()].pref_sse = sse_regs[s];
+                            },
+                            .split => |s| switch (arg.type.eightbyte(0)) {
+                                .sse => {
+                                    if (self.slots[v.int()].pref_sse == null)
+                                        self.slots[v.int()].pref_sse = sse_regs[s.sse];
+                                },
+                                .int => {
+                                    if (self.slots[v.int()].pref_gp == null)
+                                        self.slots[v.int()].pref_gp = gp_regs[s.gp];
+                                },
+                                else => {},
+                            },
+                            .stack => {},
+                        }
+                    }
+                },
+                else => {},
+            }
+        }
+        if (self.ret_value) |r| {
+            if (r.location == .virtual) {
+                const v = r.location.virtual;
+                if (!self.info[v.int()].crosses_call and !self.slots[v.int()].is_object and !isStructureReturn(self.return_type)) {
+                    if (r.type.class == .sse) {
+                        if (self.slots[v.int()].pref_sse == null)
+                            self.slots[v.int()].pref_sse = .xmm0;
+                    } else {
+                        if (self.slots[v.int()].pref_gp == null)
+                            self.slots[v.int()].pref_gp = .rax;
+                    }
+                }
+            }
+        }
     }
 
     fn allocHome(self: *Lower, ty: common.Type) i32 {
@@ -273,6 +424,134 @@ pub const Lower = struct {
         return null;
     }
 
+    fn clearIfReg(self: *Lower, v: ir.VReg) void {
+        switch (self.slots[v.int()].where) {
+            .gp, .sse => self.slots[v.int()].where = .none,
+            else => {},
+        }
+    }
+
+    fn allocCalleeSaved(self: *Lower) ?Register {
+        for (callee_saved_regs, 0..) |r, idx| {
+            if (self.occupantGp(r)) |occ| {
+                if (self.liveHere(occ)) continue;
+                self.slots[occ.int()].where = .none;
+            }
+            self.callee_saved_mask |= @as(u8, 1) << @intCast(idx);
+            return r;
+        }
+        return null;
+    }
+
+    fn findFreeGp(self: *Lower, avoid1: ?Register, avoid2: ?Register, dead_src: ?ir.VReg) ?Register {
+        const a1 = if (avoid1) |r| r.withBitSize(8) else null;
+        const a2 = if (avoid2) |r| r.withBitSize(8) else null;
+        for (alloc_gp_regs) |r| {
+            if (a1 != null and r == a1.?) continue;
+            if (a2 != null and r == a2.?) continue;
+            if (self.occupantGp(r)) |occ| {
+                if (dead_src != null and occ == dead_src.?) {
+                    return r;
+                }
+                if (self.liveHere(occ)) continue;
+                self.slots[occ.int()].where = .none;
+            }
+            return r;
+        }
+        return null;
+    }
+
+    fn findFreeSse(self: *Lower, avoid: ?Register) ?Register {
+        for (alloc_sse_regs) |r| {
+            if (avoid != null and r == avoid.?) continue;
+            if (self.occupantSse(r)) |occ| {
+                if (self.liveHere(occ)) continue;
+                self.slots[occ.int()].where = .none;
+            }
+            return r;
+        }
+        return null;
+    }
+
+    /// Pick a GP register for a newly defined value. Prefers `pref` if set,
+    /// evicting its live occupant to its preferred/callee-saved/temp reg when
+    /// possible instead of spilling. Never uses `protect` as a bounce target.
+    fn allocGp(self: *Lower, pref: ?Register, avoid: ?Register, dead_src: ?ir.VReg, protect: ?Register) !Register {
+        const av = if (avoid) |r| r.withBitSize(8) else null;
+        const prot = if (protect) |r| r.withBitSize(8) else null;
+        if (pref) |p_raw| {
+            const p = p_raw.withBitSize(8);
+            if (av == null or p != av.?) {
+                if (self.occupantGp(p)) |occ| {
+                    if ((dead_src != null and occ == dead_src.?) or !self.liveHere(occ)) {
+                        if (!(dead_src != null and occ == dead_src.?))
+                            self.slots[occ.int()].where = .none;
+                        return p;
+                    }
+                    // Try relocating `occ` to a free register instead of spilling.
+                    if (self.wantsCalleeSaved(occ)) {
+                        if (self.allocCalleeSaved()) |cs| {
+                            try self.gpCopy(cs, p);
+                            self.bindGp(occ, cs);
+                            return p;
+                        }
+                    }
+                    if (self.slots[occ.int()].pref_gp) |occ_pref| {
+                        const op = occ_pref.withBitSize(8);
+                        if (op != p and (prot == null or op != prot.?)) {
+                            const free = if (self.occupantGp(op)) |o2| !self.liveHere(o2) else true;
+                            if (free) {
+                                if (self.occupantGp(op)) |o2| self.slots[o2.int()].where = .none;
+                                try self.gpCopy(op, p);
+                                self.bindGp(occ, op);
+                                return p;
+                            }
+                        }
+                    }
+                    if (self.findFreeGp(p, prot, null)) |bounce| {
+                        try self.gpCopy(bounce, p);
+                        self.bindGp(occ, bounce);
+                        return p;
+                    }
+                } else {
+                    return p;
+                }
+            }
+        }
+        if (self.findFreeGp(av, null, dead_src)) |r| {
+            return r;
+        }
+        // All allocatable regs are live: spill one (preferring rax if not avoided).
+        const fallback: Register = if (av != null and av.? == .rax) .r10 else .rax;
+        try self.takeGp(fallback);
+        return fallback;
+    }
+
+    fn allocSse(self: *Lower, pref: ?Register) !Register {
+        if (pref) |p| {
+            if (self.occupantSse(p)) |occ| {
+                if (!self.liveHere(occ)) {
+                    self.slots[occ.int()].where = .none;
+                    return p;
+                }
+                if (self.findFreeSse(p)) |bounce| {
+                    const is_ss = self.slots[occ.int()].type.size <= 4;
+                    if (is_ss)
+                        try self.assembler.movss(.load, bounce, p, null)
+                    else
+                        try self.assembler.movsd(.load, bounce, p, null);
+                    self.bindSse(occ, bounce);
+                    return p;
+                }
+            } else {
+                return p;
+            }
+        }
+        if (self.findFreeSse(null)) |r| return r;
+        try self.takeSse(.xmm0);
+        return .xmm0;
+    }
+
     /// Drop or spill whoever is in `reg` so it can be overwritten.
     fn takeGp(self: *Lower, reg: Register) !void {
         if (self.occupantGp(reg)) |v| {
@@ -309,6 +588,16 @@ pub const Lower = struct {
         self.slots[v.int()].where = .{ .sse = reg };
     }
 
+    fn loadImm(self: *Lower, dest: Register, value: u64) !void {
+        if (value == 0) {
+            try self.assembler.xorReg(dest, dest);
+        } else if (value <= std.math.maxInt(u32)) {
+            try self.assembler.movImm32(dest, @intCast(value));
+        } else {
+            try self.assembler.mov_imm(dest, value);
+        }
+    }
+
     /// `mov dest, src` with dest in the ModRM.reg field so r8-r15 encode REX.R.
     fn gpCopy(self: *Lower, dest: Register, src: Register) !void {
         if (dest.withBitSize(8) == src.withBitSize(8)) return;
@@ -319,18 +608,6 @@ pub const Lower = struct {
         try self.assembler.movzx(dest.withBitSize(8), src.withBitSize(size), null, size);
     }
 
-    fn gpCopySized(self: *Lower, dest: Register, src: Register, ty: common.Type, size: usize) !void {
-        if (ty.signed and (size == 1 or size == 2)) {
-            const n: u8 = @intCast(size);
-            try self.assembler.movsx(dest.withBitSize(8), src.withBitSize(n), null, n);
-            return;
-        }
-        return switch (size) {
-            1, 2 => try self.gpZeroExtend(dest, src, @intCast(size)),
-            else => try self.gpCopy(dest, src),
-        };
-    }
-
     fn gpLoadSized(self: *Lower, dest: Register, base: Register, disp: i32, ty: common.Type, size: usize) !void {
         if (ty.signed and (size == 1 or size == 2)) {
             try self.assembler.movsx(dest.withBitSize(8), base, disp, @intCast(size));
@@ -338,6 +615,7 @@ pub const Lower = struct {
         }
         return switch (size) {
             1, 2 => try self.assembler.movzx(dest.withBitSize(8), base, disp, @intCast(size)),
+            4 => try self.assembler.mov(.load, dest.withBitSize(4), base, disp),
             else => try self.assembler.mov(.load, dest.withBitSize(8), base, disp),
         };
     }
@@ -354,7 +632,7 @@ pub const Lower = struct {
         try self.gpZeroExtend(reg, reg, @intCast(ty.size));
     }
 
-    fn spill(self: *Lower, v: ir.VReg) !void {
+    fn spill(self: *Lower, v: ir.VReg) error{OutOfMemory}!void {
         const home = self.ensureHome(v);
         switch (self.slots[v.int()].where) {
             .gp => |r| try self.assembler.mov(.store, .rbp, r.withBitSize(8), home),
@@ -363,6 +641,11 @@ pub const Lower = struct {
                     try self.assembler.movss(.store, .rbp, r, home)
                 else
                     try self.assembler.movsd(.store, .rbp, r, home);
+            },
+            .frame_addr => |d| {
+                try self.takeGp(.rax);
+                try self.assembler.lea(.rax, .rbp, d);
+                try self.assembler.mov(.store, .rbp, .rax, home);
             },
             .stack, .none => {},
         }
@@ -375,7 +658,18 @@ pub const Lower = struct {
             if (!self.liveAfter(v))
                 continue;
             switch (s.where) {
-                .gp, .sse => try self.spill(v),
+                .gp => |r| {
+                    if (isCalleeSaved(r)) continue;
+                    if (self.wantsCalleeSaved(v)) {
+                        if (self.allocCalleeSaved()) |cs| {
+                            try self.gpCopy(cs, r);
+                            self.bindGp(v, cs);
+                            continue;
+                        }
+                    }
+                    try self.spill(v);
+                },
+                .sse => try self.spill(v),
                 else => {},
             }
         }
@@ -384,7 +678,10 @@ pub const Lower = struct {
     fn clobberCallerSaved(self: *Lower) void {
         for (self.slots) |*s| {
             switch (s.where) {
-                .gp, .sse => s.where = if (s.home) |h| .{ .stack = h } else .none,
+                .gp => |r| if (!isCalleeSaved(r)) {
+                    s.where = if (s.home) |h| .{ .stack = h } else .none;
+                },
+                .sse => s.where = if (s.home) |h| .{ .stack = h } else .none,
                 else => {},
             }
         }
@@ -433,8 +730,6 @@ pub const Lower = struct {
             switch (places[i]) {
                 .gp => |g| {
                     if (self.slots[v.int()].is_object and !by_ptr) {
-                        // Multi-word incoming: park it in a home now so later
-                        // uses do not need both original arg registers.
                         const home = self.ensureHome(v);
                         const n = @max(eightbytes(ty.size), 1);
                         for (0..n) |w| {
@@ -448,7 +743,8 @@ pub const Lower = struct {
                         self.slots[v.int()].where = .{ .stack = home };
                     } else {
                         self.bindGp(v, gp_regs[g]);
-                        try self.extendSmall(gp_regs[g], ty);
+                        if (self.info[v.int()].needs_extend and !by_ptr)
+                            try self.extendSmall(gp_regs[g], ty);
                     }
                 },
                 .sse => |s| {
@@ -468,14 +764,13 @@ pub const Lower = struct {
                     }
                 },
                 .split => |s| {
-                    // One register: keep it there. Two chunks: the value is an
-                    // object, so park each eightbyte from its own register.
                     if (!self.slots[v.int()].is_object) {
                         switch (ty.eightbyte(0)) {
                             .sse => self.bindSse(v, sse_regs[s.sse]),
                             else => {
                                 self.bindGp(v, gp_regs[s.gp]);
-                                try self.extendSmall(gp_regs[s.gp], ty);
+                                if (self.info[v.int()].needs_extend)
+                                    try self.extendSmall(gp_regs[s.gp], ty);
                             },
                         }
                     } else {
@@ -485,12 +780,39 @@ pub const Lower = struct {
                     }
                 },
                 .stack => |off| {
+                    self.has_incoming_stack = true;
                     const disp = incomingStackBase() + @as(i32, @intCast(off));
                     self.slots[v.int()].home = disp;
                     self.slots[v.int()].where = .{ .stack = disp };
                     if (by_ptr) self.slots[v.int()].is_object = false;
                 },
             }
+        }
+    }
+
+    const MemLoc = struct { base: Register, disp: i32 };
+
+    fn resolvePtr(self: *Lower, ref: ir.Ref, off: i32) !MemLoc {
+        switch (ref) {
+            .virtual => |v| switch (self.slots[v.int()].where) {
+                .frame_addr => |d| return .{ .base = .rbp, .disp = d + off },
+                .gp => |r| return .{ .base = r.withBitSize(8), .disp = off },
+                else => {
+                    try self.takeGp(.r10);
+                    try self.loadVregToGp(.r10, v, 0);
+                    return .{ .base = .r10, .disp = off };
+                },
+            },
+            .immediate => |b| {
+                try self.takeGp(.r10);
+                try self.loadImm(.r10, b);
+                return .{ .base = .r10, .disp = off };
+            },
+            .pointer => |p| {
+                try self.takeGp(.r10);
+                try self.loadImm(.r10, @intFromPtr(p));
+                return .{ .base = .r10, .disp = off };
+            },
         }
     }
 
@@ -503,29 +825,69 @@ pub const Lower = struct {
             },
             .address_of => |i| {
                 const disp = try self.ensureInMemory(i.source);
-                try self.takeGp(.rax);
-                try self.assembler.lea(.rax, .rbp, disp);
-                self.bindGp(i.destination, .rax);
+                self.slots[i.destination.int()].where = .{ .frame_addr = disp };
             },
             .load => |i| try self.emitLoad(i.destination, i.pointer, i.offset, i.type),
             .store => |i| {
-                try self.takeGp(.r10);
-                try self.loadRefTo(.r10, i.pointer);
-                try self.copyRefToMem(i.source, i.type, .r10, i.offset);
+                const loc = try self.resolvePtr(i.pointer, i.offset);
+                // If copyRefToMem needs .rax as data temp and base is .rax, move base to .r10.
+                const needs_rax = switch (i.source) {
+                    .virtual => |v| switch (self.slots[v.int()].where) {
+                        .gp => i.type.size == 3 or i.type.size == 5 or i.type.size == 6 or i.type.size == 7,
+                        .sse => false,
+                        else => true,
+                    },
+                    .immediate, .pointer => true,
+                };
+                const base = if (needs_rax and loc.base == .rax) blk: {
+                    try self.takeGp(.r10);
+                    try self.gpCopy(.r10, .rax);
+                    break :blk Register.r10;
+                } else loc.base;
+                try self.copyRefToMem(i.source, i.type, base, loc.disp);
             },
             .load_effective_address => |i| {
-                try self.takeGp(.r10);
-                try self.loadRefTo(.r10, i.base);
-                try self.takeGp(.rax);
-                try self.assembler.lea(.rax, .r10, i.offset);
-                self.bindGp(i.destination, .rax);
+                if (i.base == .virtual) {
+                    const bv = i.base.virtual;
+                    if (self.slots[bv.int()].where == .frame_addr) {
+                        const d = self.slots[bv.int()].where.frame_addr;
+                        self.slots[i.destination.int()].where = .{ .frame_addr = d + i.offset };
+                        return;
+                    }
+                }
+                const dead_base: ?ir.VReg = switch (i.base) {
+                    .virtual => |v| if (!self.liveAfter(v)) v else null,
+                    else => null,
+                };
+                const loc = try self.resolvePtr(i.base, i.offset);
+                const reg = if (self.wantsCalleeSaved(i.destination))
+                    self.allocCalleeSaved() orelse try self.allocGp(self.slots[i.destination.int()].pref_gp, null, dead_base, loc.base)
+                else
+                    try self.allocGp(self.slots[i.destination.int()].pref_gp, null, dead_base, loc.base);
+                try self.assembler.lea(reg, loc.base, loc.disp);
+                if (dead_base) |db| self.clearIfReg(db);
+                self.bindGp(i.destination, reg);
             },
             .call => |c| try self.emitCall(c),
         }
     }
 
+    fn canTailCall(self: Lower, c: ir.Inst.Call, outgoing: u32, sret: bool) bool {
+        if (self.instruction_idx + 1 != self.inst_count) return false;
+        if (c.arguments.len == 0) return false;
+        if (outgoing != 0 or self.local_offset != 0 or self.callee_saved_mask != 0 or self.has_incoming_stack)
+            return false;
+        if (self.return_type.size == 0) {
+            return c.return_type.size == 0 or sret;
+        }
+        if (isStructureReturn(self.return_type)) return false;
+        const dst = c.destination orelse return false;
+        const rv = self.ret_value orelse return false;
+        return rv.location == .virtual and rv.location.virtual == dst and sameReturnAbi(self.return_type, c.return_type);
+    }
+
     fn emitCall(self: *Lower, c: ir.Inst.Call) !void {
-        try self.materializeCallee(c.callee);
+        try self.materializeCallee(c.callee, c.arguments, c.structure_return_dest);
         try self.spillLiveAcrossCall();
 
         var arg_types: [32]common.Type = undefined;
@@ -538,10 +900,19 @@ pub const Lower = struct {
         if (outgoing > 0)
             try self.assembler.imm32(.sub, .rsp, outgoing);
 
-        if (sret) try self.loadRefTo(gp_regs[0], c.structure_return_dest.?);
+        if (sret) {
+            try self.evictForDest(.{ .gp = gp_regs[0] }, c.structure_return_dest.?, c.arguments);
+            try self.loadRefTo(gp_regs[0], c.structure_return_dest.?);
+        }
 
         for (c.arguments, 0..) |arg, i| {
             try self.marshalArg(arg, places[i], c.arguments[i + 1 ..]);
+        }
+
+        if (self.canTailCall(c, outgoing, sret)) {
+            try self.assembler.jmp(.r11);
+            self.tail_called = true;
+            return;
         }
 
         try self.assembler.call(.r11);
@@ -553,10 +924,32 @@ pub const Lower = struct {
             try self.bindCallResult(dst, c.return_type);
     }
 
-    fn materializeCallee(self: *Lower, callee: ir.Callee) !void {
+    fn vregUsedInCallArgs(v: ir.VReg, args: []const ir.Arg, sret_dest: ?ir.Ref) bool {
+        if (sret_dest) |d| switch (d) {
+            .virtual => |sv| if (sv == v) return true,
+            else => {},
+        };
+        for (args) |a| switch (a.ref) {
+            .virtual => |av| if (av == v) return true,
+            else => {},
+        };
+        return false;
+    }
+
+    fn materializeCallee(self: *Lower, callee: ir.Callee, args: []const ir.Arg, sret_dest: ?ir.Ref) !void {
         switch (callee) {
-            .immediate => |p| try self.assembler.mov_imm(.r11, @intFromPtr(p)),
-            .virtual => |v| try self.loadVregToGp(.r11, v, 0),
+            .immediate => |p| try self.loadImm(.r11, @intFromPtr(p)),
+            .virtual => |v| {
+                const already = switch (self.slots[v.int()].where) {
+                    .gp => |r| r.withBitSize(8) == .r11,
+                    else => false,
+                };
+                if (!already) try self.loadVregToGp(.r11, v, 0);
+                // Release the old register if callee is not also passed as an arg or live after.
+                if (!self.liveAfter(v) and !vregUsedInCallArgs(v, args, sret_dest)) {
+                    self.clearIfReg(v);
+                }
+            },
         }
     }
 
@@ -601,13 +994,39 @@ pub const Lower = struct {
                 };
             },
             .stack => |off| {
-                const n: usize = if (by_ptr) 1 else @max(eightbytes(arg.type.size), 1);
                 const disp = outgoingStackDisp(off);
                 if (by_ptr) {
                     try self.loadArgPointer(.rax, arg);
                     try self.assembler.mov(.store, .rsp, .rax, disp);
                     return;
                 }
+                // Use 16-byte SIMD copy only for large structs (>= 64 bytes) to avoid
+                // 8B-to-16B store-to-load forwarding stalls on small/medium structs.
+                if (comptime CallingConvention != .Windows) {
+                    if (arg.type.size >= 64 and arg.ref == .virtual) {
+                        const v = arg.ref.virtual;
+                        if (self.slots[v.int()].where == .stack) {
+                            const xmm_free = if (self.occupantSse(.xmm15)) |occ| !self.liveHere(occ) else true;
+                            if (xmm_free) {
+                                const src_d = self.slots[v.int()].where.stack;
+                                var done: usize = 0;
+                                while (arg.type.size - done >= 16) : (done += 16) {
+                                    const d: i32 = @intCast(done);
+                                    try self.assembler.movups(.load, .xmm15, .rbp, src_d + d);
+                                    try self.assembler.movups(.store, .rsp, .xmm15, disp + d);
+                                }
+                                const rem_words = eightbytes(arg.type.size - done);
+                                for (0..rem_words) |rw| {
+                                    const w = done / 8 + rw;
+                                    try self.loadEightbyteToGp(.rax, arg, w);
+                                    try self.assembler.mov(.store, .rsp, .rax, disp + @as(i32, @intCast(w * 8)));
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
+                const n: usize = @max(eightbytes(arg.type.size), 1);
                 for (0..n) |w| {
                     try self.loadEightbyteToGp(.rax, arg, w);
                     try self.assembler.mov(.store, .rsp, .rax, disp + @as(i32, @intCast(w * 8)));
@@ -616,7 +1035,7 @@ pub const Lower = struct {
         }
     }
 
-    /// If `dest` still holds a later arg, bounce it to r10 (or spill).
+    /// If `dest` still holds a later arg, bounce it to a free register (or spill).
     fn evictForDest(self: *Lower, dest: Where, src: ir.Ref, later: []const ir.Arg) !void {
         const occ: ?ir.VReg = switch (dest) {
             .gp => |r| self.occupantGp(r),
@@ -644,15 +1063,25 @@ pub const Lower = struct {
             return;
         }
         switch (dest) {
-            .gp => {
-                // r10 is the marshal bounce; only one value at a time.
-                if (self.occupantGp(.r10)) |cur| {
-                    if (cur != v) try self.spill(cur);
+            .gp => |dreg| {
+                if (self.findFreeGp(dreg, null, null)) |bounce| {
+                    try self.gpCopy(bounce, dreg);
+                    self.bindGp(v, bounce);
+                } else {
+                    try self.spill(v);
                 }
-                try self.gpCopy(.r10, dest.gp);
-                self.bindGp(v, .r10);
             },
-            .sse => try self.spill(v),
+            .sse => |dreg| {
+                if (self.findFreeSse(dreg)) |bounce| {
+                    if (self.slots[v.int()].type.size <= 4)
+                        try self.assembler.movss(.load, bounce, dreg, null)
+                    else
+                        try self.assembler.movsd(.load, bounce, dreg, null);
+                    self.bindSse(v, bounce);
+                } else {
+                    try self.spill(v);
+                }
+            },
             else => {},
         }
     }
@@ -672,6 +1101,7 @@ pub const Lower = struct {
     }
 
     fn bindCallResult(self: *Lower, dst: ir.VReg, ty: common.Type) !void {
+        if (!self.used(dst)) return;
         if (isObject(ty) or isStructureReturn(ty)) {
             const home = self.ensureHome(dst);
             self.slots[dst.int()].is_object = true;
@@ -683,13 +1113,19 @@ pub const Lower = struct {
             self.bindSse(dst, .xmm0);
             return;
         }
+        if (self.info[dst.int()].needs_extend)
+            try self.extendSmall(.rax, ty);
+        if (self.wantsCalleeSaved(dst)) {
+            if (self.allocCalleeSaved()) |cs| {
+                try self.gpCopy(cs, .rax);
+                self.bindGp(dst, cs);
+                return;
+            }
+        }
         self.bindGp(dst, .rax);
-        try self.extendSmall(.rax, ty);
     }
 
     fn storeReturnToDisp(self: *Lower, ty: common.Type, d: i32) !void {
-        // Return registers are numbered per class, not per chunk: the first
-        // INTEGER eightbyte is rax even when it is the high chunk.
         var gp_i: usize = 0;
         var sse_i: usize = 0;
         const n = @max(eightbytes(ty.size), 1);
@@ -716,31 +1152,50 @@ pub const Lower = struct {
     }
 
     fn emitLoad(self: *Lower, dst: ir.VReg, ptr: ir.Ref, off: i32, ty: common.Type) !void {
-        try self.takeGp(.r10);
-        try self.loadRefTo(.r10, ptr);
+        const dead_ptr: ?ir.VReg = switch (ptr) {
+            .virtual => |v| if (!self.liveAfter(v)) v else null,
+            else => null,
+        };
+        const loc = try self.resolvePtr(ptr, off);
         self.slots[dst.int()].type = ty;
         if (isObject(ty)) {
+            const base = if (loc.base == .rax) blk: {
+                try self.takeGp(.r10);
+                try self.gpCopy(.r10, .rax);
+                break :blk Register.r10;
+            } else loc.base;
             const home = self.ensureHome(dst);
             self.slots[dst.int()].is_object = true;
-            try self.copyMemToDisp(.r10, off, home, ty.size);
+            try self.copyMemToDisp(base, loc.disp, home, ty.size);
             self.slots[dst.int()].where = .{ .stack = home };
+            if (dead_ptr) |dp| self.clearIfReg(dp);
         } else if (ty.class == .sse) {
-            try self.takeSse(.xmm0);
+            const reg = try self.allocSse(self.slots[dst.int()].pref_sse);
             if (ty.size <= 4)
-                try self.assembler.movss(.load, .xmm0, .r10, off)
+                try self.assembler.movss(.load, reg, loc.base, loc.disp)
             else
-                try self.assembler.movsd(.load, .xmm0, .r10, off);
-            self.bindSse(dst, .xmm0);
+                try self.assembler.movsd(.load, reg, loc.base, loc.disp);
+            if (dead_ptr) |dp| self.clearIfReg(dp);
+            self.bindSse(dst, reg);
         } else {
-            try self.takeGp(.rax);
-            try self.loadSized(.rax, .r10, off, @max(ty.size, 1));
-            try self.extendSmall(.rax, ty);
-            self.bindGp(dst, .rax);
+            const odd = ty.size == 3 or ty.size == 5 or ty.size == 6 or ty.size == 7;
+            const avoid: ?Register = if (odd) loc.base else null;
+            const reg = if (self.wantsCalleeSaved(dst))
+                self.allocCalleeSaved() orelse try self.allocGp(self.slots[dst.int()].pref_gp, avoid, dead_ptr, loc.base)
+            else
+                try self.allocGp(self.slots[dst.int()].pref_gp, avoid, dead_ptr, loc.base);
+            if (odd) {
+                try self.loadSized(reg, loc.base, loc.disp, ty.size);
+            } else {
+                try self.gpLoadSized(reg, loc.base, loc.disp, ty, @max(ty.size, 1));
+            }
+            if (dead_ptr) |dp| self.clearIfReg(dp);
+            self.bindGp(dst, reg);
         }
     }
 
     pub fn emitReturn(self: *Lower, return_type: common.Type, ret: ?Value, sret_vreg: ?ir.VReg) !void {
-        if (return_type.size == 0) return;
+        if (self.tail_called or return_type.size == 0) return;
         const v = ret.?;
         if (isStructureReturn(return_type)) {
             const dest = sret_vreg orelse return error.MissingReturnValue;
@@ -776,18 +1231,55 @@ pub const Lower = struct {
     }
 
     pub fn wrapFrame(self: *Lower) !void {
+        if (self.tail_called) return;
         const a = self.assembler.allocator;
         const emitted = try self.assembler.array.toOwnedSlice(a);
         defer a.free(emitted);
 
-        self.assembler.array = try std.ArrayList(Instruction).initCapacity(a, emitted.len + 6);
+        const cs_count: usize = @popCount(self.callee_saved_mask);
+        const local_size: usize = @intCast(-self.local_offset);
+
+        // Odd number of callee-saved pushes (1, 3, 5) aligns RSP to 16 bytes
+        // directly when there are no stack locals or incoming stack arguments.
+        if (local_size == 0 and !self.has_incoming_stack and cs_count > 0 and (cs_count % 2 == 1)) {
+            self.assembler.array = try std.ArrayList(Instruction).initCapacity(a, emitted.len + cs_count * 2 + 1);
+            for (callee_saved_regs, 0..) |r, idx| {
+                if ((self.callee_saved_mask & (@as(u8, 1) << @intCast(idx))) != 0)
+                    try self.assembler.push(r);
+            }
+            try self.assembler.appendInsnSlice(emitted);
+            var idx: usize = callee_saved_regs.len;
+            while (idx > 0) {
+                idx -= 1;
+                if ((self.callee_saved_mask & (@as(u8, 1) << @intCast(idx))) != 0)
+                    try self.assembler.pop(callee_saved_regs[idx]);
+            }
+            try self.assembler.ret();
+            return;
+        }
+
+        self.assembler.array = try std.ArrayList(Instruction).initCapacity(a, emitted.len + cs_count * 2 + 6);
         try self.assembler.push(.rbp);
         try self.assembler.mov(.store, .rbp, .rsp, null);
-        const frame: u32 = @intCast(std.mem.Alignment.@"16".forward(@as(usize, @intCast(-self.local_offset))));
+        const frame: u32 = @intCast(std.mem.Alignment.@"16".forward(local_size + cs_count * 8));
         // Empty frame: rsp is already 16-aligned after `push rbp`.
         if (frame > 0)
-            try self.assembler.imm32(.sub, .rsp, frame);
+            try self.assembler.imm(.sub, .rsp, frame);
+        var save_off: i32 = -@as(i32, @intCast(local_size));
+        for (callee_saved_regs, 0..) |r, idx| {
+            if ((self.callee_saved_mask & (@as(u8, 1) << @intCast(idx))) != 0) {
+                save_off -= 8;
+                try self.assembler.mov(.store, .rbp, r, save_off);
+            }
+        }
         try self.assembler.appendInsnSlice(emitted);
+        save_off = -@as(i32, @intCast(local_size));
+        for (callee_saved_regs, 0..) |r, idx| {
+            if ((self.callee_saved_mask & (@as(u8, 1) << @intCast(idx))) != 0) {
+                save_off -= 8;
+                try self.assembler.mov(.load, r, .rbp, save_off);
+            }
+        }
         try self.assembler.mov(.store, .rsp, .rbp, null);
         try self.assembler.pop(.rbp);
         try self.assembler.ret();
@@ -806,8 +1298,8 @@ pub const Lower = struct {
     fn loadRefTo(self: *Lower, dest: Register, ref: ir.Ref) !void {
         switch (ref) {
             .virtual => |v| try self.loadVregToGp(dest, v, 0),
-            .immediate => |b| try self.assembler.mov_imm(dest, b),
-            .pointer => |p| try self.assembler.mov_imm(dest, @intFromPtr(p)),
+            .immediate => |b| try self.loadImm(dest, b),
+            .pointer => |p| try self.loadImm(dest, @intFromPtr(p)),
         }
     }
 
@@ -822,20 +1314,19 @@ pub const Lower = struct {
         switch (self.slots[v.int()].where) {
             .gp => |r| {
                 std.debug.assert(word == 0);
-                try self.gpCopySized(dest, r, self.slots[v.int()].type, size);
+                // Values in GP registers are already extended when defined/incoming.
+                try self.gpCopy(dest, r);
+            },
+            .frame_addr => |d| {
+                std.debug.assert(word == 0);
+                try self.assembler.lea(dest.withBitSize(8), .rbp, d);
             },
             .stack => |d| try self.gpLoadSized(dest, .rbp, d + add, self.slots[v.int()].type, size),
             .sse => |r| {
                 std.debug.assert(word == 0);
-                const scratch = self.ensureScratch();
-                if (self.slots[v.int()].type.size <= 4)
-                    try self.assembler.movss(.store, .rbp, r, scratch)
-                else
-                    try self.assembler.movsd(.store, .rbp, r, scratch);
-                try self.assembler.mov(.load, dest.withBitSize(8), .rbp, scratch);
+                try self.assembler.movqXmmToGp(dest.withBitSize(8), r);
             },
             .none => {
-                // Dead unused vreg should never be loaded.
                 std.debug.assert(self.used(v));
                 try self.spill(v);
                 try self.gpLoadSized(dest, .rbp, self.slots[v.int()].home.? + add, self.slots[v.int()].type, size);
@@ -848,12 +1339,11 @@ pub const Lower = struct {
             .virtual => |v| try self.loadVregToGp(dest, v, word),
             .immediate => |bits| {
                 std.debug.assert(word == 0);
-                try self.assembler.mov_imm(dest, bits);
-                try self.extendSmall(dest, arg.type);
+                try self.loadImm(dest, extendImmBits(bits, arg.type));
             },
             .pointer => |p| {
                 std.debug.assert(word == 0);
-                try self.assembler.mov_imm(dest, @intFromPtr(p));
+                try self.loadImm(dest, @intFromPtr(p));
             },
         }
     }
@@ -878,49 +1368,58 @@ pub const Lower = struct {
                         try self.assembler.movsd(.load, dest, .rbp, d + add);
                 },
                 .gp => |r| {
-                    const scratch = self.ensureScratch();
-                    try self.assembler.mov(.store, .rbp, r.withBitSize(8), scratch);
                     if (scalar_ss)
-                        try self.assembler.movss(.load, dest, .rbp, scratch)
+                        try self.assembler.movdGpToXmm(dest, r)
                     else
-                        try self.assembler.movsd(.load, dest, .rbp, scratch);
+                        try self.assembler.movqGpToXmm(dest, r.withBitSize(8));
                 },
+                .frame_addr => unreachable,
                 .none => {
                     try self.spill(v);
                     try self.loadEightbyteToSse(dest, arg, word);
                 },
             },
             .immediate => |bits| {
-                // The integer result of the previous call may still be in rax.
-                // Spill it before the float bits reuse that register.
-                try self.takeGp(.rax);
-                try self.assembler.mov_imm(.rax, bits);
-                const scratch = self.ensureScratch();
-                try self.assembler.mov(.store, .rbp, .rax, scratch);
+                if (bits == 0) {
+                    try self.assembler.xorps(dest, dest);
+                    return;
+                }
+                const scratch_gp = self.findFreeGp(null, null, null) orelse blk: {
+                    try self.takeGp(.rax);
+                    break :blk Register.rax;
+                };
+                try self.loadImm(scratch_gp, bits);
                 if (scalar_ss)
-                    try self.assembler.movss(.load, dest, .rbp, scratch)
+                    try self.assembler.movdGpToXmm(dest, scratch_gp)
                 else
-                    try self.assembler.movsd(.load, dest, .rbp, scratch);
+                    try self.assembler.movqGpToXmm(dest, scratch_gp);
             },
             .pointer => unreachable,
         }
     }
 
     fn copyMemToDisp(self: *Lower, src_base: Register, src_off: i32, dst_disp: i32, size: usize) !void {
+        var off: usize = 0;
+        if (size >= 64) {
+            if (self.findFreeSse(null)) |xmm| {
+                while (size - off >= 16) : (off += 16) {
+                    const sd = src_off + @as(i32, @intCast(off));
+                    const dd = dst_disp + @as(i32, @intCast(off));
+                    try self.assembler.movups(.load, xmm, src_base, sd);
+                    try self.assembler.movups(.store, .rbp, xmm, dd);
+                }
+            }
+        }
+        if (off >= size) return;
         try self.takeGp(.rax);
-        const words = eightbytes(size);
-        var w: usize = 0;
-        while (w + 1 <= words) : (w += 1) {
-            const left = size - w * 8;
+        while (off < size) {
+            const left = size - off;
             const chunk: usize = if (left >= 8) 8 else left;
-            const sd = src_off + @as(i32, @intCast(w * 8));
-            const dd = dst_disp + @as(i32, @intCast(w * 8));
+            const sd = src_off + @as(i32, @intCast(off));
+            const dd = dst_disp + @as(i32, @intCast(off));
             try self.loadSized(.rax, src_base, sd, chunk);
             try self.storeSized(.rbp, dd, .rax, chunk);
-        }
-        if (size > 0 and words == 0) {
-            try self.loadSized(.rax, src_base, src_off, size);
-            try self.storeSized(.rbp, dst_disp, .rax, size);
+            off += chunk;
         }
     }
 
@@ -928,16 +1427,28 @@ pub const Lower = struct {
         switch (ref) {
             .virtual => |v| switch (self.slots[v.int()].where) {
                 .stack => |d| {
+                    const size = @max(ty.size, 1);
+                    var off: usize = 0;
+                    if (size >= 64) {
+                        if (self.findFreeSse(null)) |xmm| {
+                            while (size - off >= 16) : (off += 16) {
+                                const sd = d + @as(i32, @intCast(off));
+                                const dd = dst_off + @as(i32, @intCast(off));
+                                try self.assembler.movups(.load, xmm, .rbp, sd);
+                                try self.assembler.movups(.store, dst_base, xmm, dd);
+                            }
+                        }
+                    }
+                    if (off >= size) return;
                     try self.takeGp(.rax);
-                    const size = ty.size;
-                    const words = eightbytes(@max(size, 1));
-                    for (0..words) |w| {
-                        const left = if (size > w * 8) size - w * 8 else 8;
-                        const chunk: usize = if (left >= 8) 8 else if (size == 0) 8 else left;
-                        const sd = d + @as(i32, @intCast(w * 8));
-                        const dd = dst_off + @as(i32, @intCast(w * 8));
-                        try self.loadSized(.rax, .rbp, sd, if (size == 0) 8 else chunk);
-                        try self.storeSized(dst_base, dd, .rax, if (size == 0) 8 else chunk);
+                    while (off < size) {
+                        const left = size - off;
+                        const chunk: usize = if (left >= 8) 8 else left;
+                        const sd = d + @as(i32, @intCast(off));
+                        const dd = dst_off + @as(i32, @intCast(off));
+                        try self.loadSized(.rax, .rbp, sd, chunk);
+                        try self.storeSized(dst_base, dd, .rax, chunk);
+                        off += chunk;
                     }
                 },
                 .gp => |r| try self.storeSized(dst_base, dst_off, r, @max(ty.size, 1)),
@@ -947,6 +1458,11 @@ pub const Lower = struct {
                     else
                         try self.assembler.movsd(.store, dst_base, r, dst_off);
                 },
+                .frame_addr => |d| {
+                    try self.takeGp(.rax);
+                    try self.assembler.lea(.rax, .rbp, d);
+                    try self.assembler.mov(.store, dst_base, .rax, dst_off);
+                },
                 .none => {
                     try self.spill(v);
                     try self.copyRefToMem(ref, ty, dst_base, dst_off);
@@ -954,25 +1470,26 @@ pub const Lower = struct {
             },
             .immediate => |bits| {
                 try self.takeGp(.rax);
-                try self.assembler.mov_imm(.rax, bits);
+                try self.loadImm(.rax, bits);
                 try self.storeSized(dst_base, dst_off, .rax, @max(ty.size, 1));
             },
             .pointer => |p| {
                 try self.takeGp(.rax);
-                try self.assembler.mov_imm(.rax, @intFromPtr(p));
+                try self.loadImm(.rax, @intFromPtr(p));
                 try self.assembler.mov(.store, dst_base, .rax, dst_off);
             },
         }
     }
 
-    /// r11 is the callee, so a copy during argument marshalling prefers r10
-    /// and rax. Overwriting the scratch home is fine: it is not a user object.
+    /// Must pick a low GP register (rax/rcx/rdx) because r8-r15 do not have
+    /// 16-bit or 32-bit variants in `x86_64.Register`, so `withBitSize(2)` on
+    /// r10 would emit a 64-bit store.
     fn pieceReg(a: Register, b: Register) Register {
         const aa = a.withBitSize(8);
         const bb = b.withBitSize(8);
-        if (aa != .r10 and bb != .r10) return .r10;
         if (aa != .rax and bb != .rax) return .rax;
-        return .r11;
+        if (aa != .rcx and bb != .rcx) return .rcx;
+        return .rdx;
     }
 
     fn xferPieces(
@@ -984,8 +1501,6 @@ pub const Lower = struct {
         size: usize,
         piece: Register,
     ) !void {
-        // The caller names the temp. Picking r10 here drops a user pointer
-        // that copyRefToMem keeps in r10 across an odd-sized load.
         std.debug.assert(piece.withBitSize(8) != src_base.withBitSize(8));
         std.debug.assert(piece.withBitSize(8) != dst_base.withBitSize(8));
         try self.takeGp(piece);
@@ -1015,15 +1530,15 @@ pub const Lower = struct {
             4 => try self.assembler.mov(.load, dest.withBitSize(4), base, disp),
             8 => try self.assembler.mov(.load, dest.withBitSize(8), base, disp),
             3, 5, 6, 7 => {
-                // A 4-byte or 8-byte mov would read past the object. Stage the
-                // exact bytes in the scratch home, then load that. Only
-                // `dest` may be clobbered: the store address lives in r10.
                 const scratch = self.ensureScratch();
-                std.debug.assert(base.withBitSize(8) != dest.withBitSize(8));
-                try self.takeGp(dest);
-                try self.assembler.mov_imm(dest, 0);
-                try self.assembler.mov(.store, .rbp, dest.withBitSize(8), scratch);
-                try self.xferPieces(base, disp, .rbp, scratch, size, dest);
+                const piece = if (!dest.isExtendedBase() and dest.withBitSize(8) != base.withBitSize(8))
+                    dest.withBitSize(8)
+                else
+                    pieceReg(base, .rbp);
+                try self.takeGp(piece);
+                try self.assembler.xorReg(piece, piece);
+                try self.assembler.mov(.store, .rbp, piece, scratch);
+                try self.xferPieces(base, disp, .rbp, scratch, size, piece);
                 try self.assembler.mov(.load, dest.withBitSize(8), .rbp, scratch);
             },
             else => try self.assembler.mov(.load, dest.withBitSize(8), base, disp),
@@ -1037,9 +1552,6 @@ pub const Lower = struct {
             4 => try self.assembler.mov(.store, base, src.withBitSize(4), disp),
             8 => try self.assembler.mov(.store, base, src.withBitSize(8), disp),
             3, 5, 6, 7 => {
-                // Park the register first. The piece temp may be `src`, and
-                // the user's buffer must not receive the bytes past `size`.
-                // `base` stays intact: it is the pointer just loaded into r10.
                 const scratch = self.ensureScratch();
                 try self.assembler.mov(.store, .rbp, src.withBitSize(8), scratch);
                 const piece = pieceReg(.rbp, base);
